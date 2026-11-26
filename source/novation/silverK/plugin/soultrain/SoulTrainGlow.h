@@ -8,6 +8,116 @@
 
 namespace soultrain {
 
+struct ControlShadow {
+    juce::Image image;
+    juce::Rectangle<float> bounds;
+    juce::Rectangle<int> area, face;
+
+    static ControlShadow rounded(juce::Rectangle<float> body,float corner,int blur,
+                                 juce::Point<int> offset,juce::Colour colour)
+    {
+        const auto margin=blur+std::max(std::abs(offset.x),std::abs(offset.y));
+        const auto raster=body.expanded(float(margin)).getSmallestIntegerContainer();
+        constexpr int scale=2;
+        juce::Image image(juce::Image::ARGB,raster.getWidth()*scale,raster.getHeight()*scale,true);
+        juce::Graphics graphics(image);
+        juce::Path path;
+        path.addRoundedRectangle((body-raster.getPosition().toFloat())*float(scale),corner*scale);
+        juce::DropShadow(colour,blur*scale,offset*scale).drawForPath(graphics,path);
+        return {image,raster.toFloat(),raster,body.getSmallestIntegerContainer()};
+    }
+
+    bool visibleIn(juce::Rectangle<int> clip) const
+    {
+        const auto overlap=area.getIntersection(clip);
+        return !overlap.isEmpty() && !face.contains(overlap);
+    }
+
+    void paint(juce::Graphics& g,float opacity=1.f,juce::Point<float> offset={}) const
+    {
+        g.setOpacity(opacity);
+        g.drawImage(image,bounds+offset);
+        g.setOpacity(1.f);
+    }
+};
+
+class SharpGlyphMask {
+public:
+    template<class BuildOutline>
+    void draw(juce::Graphics& g,BuildOutline buildOutline) const
+    {
+        const auto scale=juce::jlimit(.5f,4.f,g.getInternalContext().getPhysicalPixelScaleFactor());
+        if (!image.isValid() || pixelsPerPoint!=scale) {
+            const auto outline=buildOutline();
+            if (outline.isEmpty()) return;
+            const auto pixels=(outline.getBounds()*scale).getSmallestIntegerContainer();
+            if (pixels.isEmpty()) return;
+            pixelsPerPoint=scale;
+            bounds=pixels.toFloat()/scale;
+            image=juce::Image(juce::Image::SingleChannel,pixels.getWidth(),pixels.getHeight(),true);
+            {
+                juce::Graphics raster(image);
+                raster.setColour(juce::Colours::white);
+                raster.fillPath(outline,juce::AffineTransform::scale(scale)
+                    .translated(-float(pixels.getX()),-float(pixels.getY())));
+            }
+            const juce::Image::BitmapData data(image,juce::Image::BitmapData::readWrite);
+            for (int y=0;y<data.height;++y) {
+                auto* line=data.getLinePointer(y);
+                for (int x=0;x<data.width;++x) line[x]=line[x]>=128?255:0;
+            }
+        }
+        juce::Graphics::ScopedSaveState save(g);
+        g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
+        g.drawImage(image,bounds,juce::RectanglePlacement::stretchToFit,true);
+    }
+
+    void clear() { image={}; }
+
+private:
+    mutable juce::Image image;
+    mutable juce::Rectangle<float> bounds;
+    mutable float pixelsPerPoint=0.f;
+};
+
+inline void drawGlyphs(juce::Graphics& g,const juce::GlyphArrangement& glyphs,bool smooth,
+                       const SharpGlyphMask& sharp={})
+{
+    if (smooth) glyphs.draw(g);
+    else sharp.draw(g,[&glyphs]{
+        juce::Path outline;
+        glyphs.createPath(outline);
+        return outline;
+    });
+}
+
+inline void controlText(juce::Graphics& g,const juce::String& value,juce::Rectangle<float> bounds,
+                        juce::Justification align,bool smooth,bool ellipsis=true)
+{
+    if (value.isEmpty() || !g.clipRegionIntersects(bounds.getSmallestIntegerContainer())) return;
+    if (smooth) {
+        g.drawText(value,bounds,align,ellipsis);
+        return;
+    }
+    juce::GlyphArrangement text;
+    text.addCurtailedLineOfText(g.getCurrentFont(),value,0.f,0.f,bounds.getWidth(),ellipsis);
+    text.justifyGlyphs(0,text.getNumGlyphs(),bounds.getX(),bounds.getY(),bounds.getWidth(),bounds.getHeight(),align);
+    drawGlyphs(g,text,false);
+}
+
+inline void fittedControlText(juce::Graphics& g,const juce::String& value,juce::Rectangle<int> bounds,
+                              juce::Justification align,bool smooth,int lines=1,float minimumScale=0.f)
+{
+    if (smooth) {
+        g.drawFittedText(value,bounds,align,lines,minimumScale);
+        return;
+    }
+    juce::GlyphArrangement text;
+    text.addFittedText(g.getCurrentFont(),value,float(bounds.getX()),float(bounds.getY()),
+        float(bounds.getWidth()),float(bounds.getHeight()),align,lines,minimumScale);
+    drawGlyphs(g,text,false);
+}
+
 struct TextShadow {
     juce::Colour colour;
     float x, y, radius;

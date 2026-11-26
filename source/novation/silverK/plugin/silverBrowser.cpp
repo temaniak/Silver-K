@@ -564,10 +564,13 @@ juce::var Browser::webSnapshot()const{
  cachedWebSelection=selected;
  const auto& items=*cachedWebRows.getArray();
  juce::Array<juce::var> paths,availableFilters,filters;
+ const auto userFolder=p.userPatchesFolder();
  for(const auto& path:presetPaths){
   auto* item=new juce::DynamicObject;
-  item->setProperty("path",juce::String(path.source->name));
+  const juce::File file(path.source->name);
+  item->setProperty("path",file.getFullPathName());
   item->setProperty("active",path.active);
+  item->setProperty("removable",file!=userFolder && !file.isAChildOf(userFolder));
   paths.add(juce::var(item));
  }
  for(const auto& facet:facets)availableFilters.add(facet);
@@ -605,7 +608,11 @@ void Browser::webAction(const juce::var& message){
   const auto path=message["path"].toString();
   const auto it=std::find_if(presetPaths.begin(),presetPaths.end(),[&](const auto& item){return juce::String(item.source->name)==path;});
   if(it==presetPaths.end())return;
-  if(action=="removePresetPath")p.patchLibrary.removePath(it->source);
+  if(action=="removePresetPath"){
+   const juce::File file(path);
+   const auto userFolder=p.userPatchesFolder();
+   if(file!=userFolder && !file.isAChildOf(userFolder))p.patchLibrary.removePath(it->source);
+  }
   else{
    it->active=bool(value);
    p.patchLibrary.setPresetPathActive(juce::File(path),it->active);

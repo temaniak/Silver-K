@@ -143,8 +143,30 @@ void Processor::parameterChanged(const juce::String& id,float v){
 void Processor::refreshControls(){
  if(isFirmwareLoading())return;
  std::lock_guard guard(controlMutex);
- if(ownedK){std::array<uint8_t,128> patch;if(!ownedK->patch(patch))return;syncingProcessor=this;
- for(size_t i=0;i<KCount;++i){const auto& c=kstation::controls::Catalog[i];if(c.patchOffset<0)continue;const size_t n=ParameterCount+i;int v=(patch[c.patchOffset]&c.patchMask)>>c.patchShift;v=juce::jlimit(int(c.minimum),int(c.maximum),v);const int requested=awaiting[n].load();if(requested>=0){if(v==requested && pending[n].load()<0)awaiting[n].store(-1);else if(uint32_t(juce::Time::getMillisecondCounter()-editTime[n].load())<2000 || pending[n].load()>=0)continue;else awaiting[n].store(-1);}auto* p=parameters.getParameter(parameterIds[n]);if(p->convertFrom0to1(p->getValue())!=v)p->setValueNotifyingHost(p->convertTo0to1(v));}syncingProcessor=nullptr;return;}
+ if(ownedK){
+  const auto state=ownedK->editorState(false);
+  if(!state || state->parts[0].parameterBytes!=128)return;
+  const auto& part=state->parts[0];
+  syncingProcessor=this;
+  for(size_t i=0;i<KCount;++i){
+   const auto& c=kstation::controls::Catalog[i];
+   const bool isVolume=c.mapping==kstation::controls::Mapping::CC && c.number==7;
+   if(c.patchOffset<0 && !isVolume)continue;
+   const int raw=isVolume?part.volume:(part.parameters[c.patchOffset]&c.patchMask)>>c.patchShift;
+   const int v=juce::jlimit(int(c.minimum),int(c.maximum),raw);
+   const size_t n=ParameterCount+i;
+   const int requested=awaiting[n].load();
+   if(requested>=0){
+    if(v==requested && pending[n].load()<0)awaiting[n].store(-1);
+    else if(uint32_t(juce::Time::getMillisecondCounter()-editTime[n].load())<2000 || pending[n].load()>=0)continue;
+    else awaiting[n].store(-1);
+   }
+   auto* parameter=parameters.getParameter(parameterIds[n]);
+   if(parameter->convertFrom0to1(parameter->getValue())!=v)parameter->setValueNotifyingHost(parameter->convertTo0to1(v));
+  }
+  syncingProcessor=nullptr;
+  return;
+ }
  if(!ownedDevice)return;
  const auto state=ownedDevice->editorState(false);
  if(!state)return;
@@ -291,7 +313,8 @@ bool Processor::reconfigureEngines(double rate,int block,int profile,bool parall
   if(ownedK){
    saved=ownedK->saveArchive();
    if(saved.empty()){error="K-Station is busy. Try again after pending MIDI completes.";return false;}
-   nextK=std::make_unique<KEngine>(kRom,rate,block,saved,floor);
+   nextK=std::make_unique<KEngine>(kRom,rate,block,saved,floor,
+                                  uint8_t(parameters.getRawParameterValue("k_volume")->load()));
   }else if(ownedDevice){
    saved=ownedDevice->saveArchive();
    if(saved.empty()){error="KS is busy. Try again after pending MIDI completes.";return false;}
@@ -337,6 +360,28 @@ void Processor::setFirmwareSwitch(FirmwareSwitch mode){
  savePreferences();
  updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
 }
+void Processor::setOutputGain(OutputGain next){
+ for(auto& db:next.manualDb)
+  db=int8_t(juce::jlimit(OutputGain::MinimumDb,OutputGain::MaximumDb,int(db)));
+ if(next.balance!=OutputGain::Balance::Centered)next.balance=OutputGain::Balance::KSReference;
+ if(outputGainSettings.exchange(next,std::memory_order_relaxed)==next)return;
+ updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
+}
+void Processor::applyOutputGain(juce::AudioBuffer<float>& audio,bool kStation)noexcept{
+ const int db=outputGain().effectiveDb(kStation);
+ const bool firstBlock=!appliedOutputGainDb || outputGainRampRate!=hostRate;
+ if(firstBlock || *appliedOutputGainDb!=db){
+  const float target=juce::Decibels::decibelsToGain(float(db));
+  if(firstBlock){
+   // Host prepare can reenter while the audio thread is still using the current ramp.
+   outputGainRamp.reset(hostRate,.01);
+   outputGainRampRate=hostRate;
+   outputGainRamp.setCurrentAndTargetValue(target);
+  }else outputGainRamp.setTargetValue(target);
+  appliedOutputGainDb=db;
+ }
+ if(db!=0 || outputGainRamp.isSmoothing())outputGainRamp.applyGain(audio,audio.getNumSamples());
+}
 void Processor::processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& midi){
  using namespace baseLib::performance;
  juce::ScopedNoDenormals no;
@@ -344,12 +389,15 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& m
  struct Guard{std::atomic<unsigned>& n;~Guard(){--n;}} guard{activeAudio};
  auto* k=kDevice.load();
  auto* d=device.load();
- if((!k && !d) || !audio.getNumSamples()){audio.clear();midi.clear();return;}
+ if((!k && !d) || !audio.getNumSamples()){
+  if(!k && !d)appliedOutputGainDb.reset();
+  audio.clear();midi.clear();return;
+ }
  Scope callbackTiming(&performanceDiagnostics,Metric::Callback,uint64_t(audio.getNumSamples()),hostRate>0?uint64_t(audio.getNumSamples()*1.0e9/hostRate):0);
  const auto diagnosticEpoch=performanceDiagnostics.epoch();
  if(diagnosticEpoch){performanceDiagnostics.add(Metric::HostFrames,diagnosticEpoch,uint64_t(audio.getNumSamples()));performanceDiagnostics.add(Metric::OfflineCallbacks,diagnosticEpoch,isNonRealtime()?1:0);}
  const auto timing=prepareClockPosition();
- if(k){processK(*k,audio,midi,timing);return;}
+ if(k){processK(*k,audio,midi,timing);applyOutputGain(audio,true);return;}
  const auto& [position,loop]=timing;
  Scope controlTiming(&performanceDiagnostics,Metric::Controls);
  const auto state=d->fullSnapshot(true);
@@ -401,6 +449,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& m
  else if(getBusCount(false)>1 && getBus(false,1)->isEnabled()){auto aux=getBusBuffer(audio,false,1);channels[2]=aux.getWritePointer(0);channels[3]=aux.getWritePointer(1);}
  controlTiming.finish();Scope renderTiming(&performanceDiagnostics,Metric::AudioRender,uint64_t(audio.getNumSamples()));
  d->render(channels,audio.getNumSamples(),isNonRealtime(),getTotalNumInputChannels()?audio.getReadPointer(0):nullptr,getTotalNumInputChannels()>1?audio.getReadPointer(1):nullptr,position,loop);midi.clear();
+ applyOutputGain(audio,false);
 }
 juce::String Processor::status()const{
  if(isFirmwareLoading())return "Loading firmware...";
@@ -432,6 +481,11 @@ void Processor::getStateInformation(juce::MemoryBlock& out){std::lock_guard guar
  state.setProperty("ksDrumSelections",drumSelections.joinIntoString(","),nullptr);
  state.setProperty("ksDrumRetriggerOff",drumRetriggerOff,nullptr);
  state.setProperty("firmwareSwitch",int(firmwareSwitch()),nullptr);
+ const auto gain=outputGain();
+ state.setProperty("kOutputGainDb",int(gain.manualDb[0]),nullptr);
+ state.setProperty("ksOutputGainDb",int(gain.manualDb[1]),nullptr);
+ state.setProperty("matchFirmwareGain",gain.match,nullptr);
+ state.setProperty("firmwareGainBalance",int(gain.balance),nullptr);
  if(isKStation() && keptKProgramKey.isNotEmpty())state.setProperty("keptKProgramKey",keptKProgramKey,nullptr);
  else state.removeProperty("keptKProgramKey",nullptr);
  const auto& recall=isKStation()?lastKSSound:lastKSound;
@@ -481,6 +535,13 @@ void Processor::setStateInformation(const void* data,int size){
  std::lock_guard guard(controlMutex);
  struct PreferenceRestore{std::function<void()> finish;~PreferenceRestore(){finish();}} restore{[this]{preferenceBaseline=preferenceValues();}};
  stopEngines();os.clear();kRom.clear();kState.clear();bank.clear();flash.clear();programToRestore.clear();ksCommandState.clear();
+ const auto savedGain=[&](const char* key){
+  return int8_t(juce::jlimit(OutputGain::MinimumDb,OutputGain::MaximumDb,int(state.getProperty(key,0))));
+ };
+ const auto balance=int(state.getProperty("firmwareGainBalance",0))==int(OutputGain::Balance::Centered)?
+                     OutputGain::Balance::Centered:OutputGain::Balance::KSReference;
+ outputGainSettings.store({{savedGain("kOutputGainDb"),savedGain("ksOutputGainDb")},balance,
+                           bool(state.getProperty("matchFirmwareGain",false))},std::memory_order_relaxed);
  juce::MemoryBlock drumBytes;
  const auto savedDrums=state.getProperty("ksUserDrums").toString();
  if(savedDrums.length()<=int(2*command::KSUserDrumBytes{}.size()))
@@ -628,7 +689,8 @@ void Processor::rebuildK(){
  stopEngines();
  kMode.store(true);
  try{
-  auto candidate=std::make_unique<KEngine>(kRom,hostRate,hostBlock,kState,CommandEngine::BufferFloors[bufferProfile()]);
+  auto candidate=std::make_unique<KEngine>(kRom,hostRate,hostBlock,kState,CommandEngine::BufferFloors[bufferProfile()],
+                                           uint8_t(parameters.getRawParameterValue("k_volume")->load()));
   if(kState.empty())kState=candidate->saveArchive();
   publishK(std::move(candidate));
  }catch(const std::exception& error){message=error.what();}
@@ -716,7 +778,8 @@ bool Processor::loadK(const juce::File& file,const kstation::Rom& rom,juce::Stri
    archive=command::encodeControllerArchive(*target);
    name=ksPartName(source->activeProgram,outgoing->part);
   }
-  auto candidate=std::make_unique<KEngine>(rom.data(),hostRate,hostBlock,archive,CommandEngine::BufferFloors[bufferProfile()]);
+  auto candidate=std::make_unique<KEngine>(rom.data(),hostRate,hostBlock,archive,CommandEngine::BufferFloors[bufferProfile()],
+                                           uint8_t(parameters.getRawParameterValue("k_volume")->load()));
   auto initial=candidate->saveArchive();
   if(initial.empty()){error="Cannot read the loaded K-Station sound";return false;}
   juce::String projection;
@@ -795,6 +858,90 @@ std::vector<Control> Processor::visibleControls()const{if(isKStation())return kC
 const Control* Processor::spec(const juce::String& id)const{static const auto k=kControls();if(isKStation()){for(const auto& c:k)if(id==c.id)return &c;}else for(const auto& c:controls)if(semanticId(id)==semanticId(c.id))return &c;return nullptr;}
 juce::String Processor::uiParameterId(const juce::String& id)const{return isKStation()?"k_"+id:currentPart()?"part"+juce::String(currentPart()+1)+"_"+id:id;}
 juce::RangedAudioParameter* Processor::uiParameter(const juce::String& id){return parameters.getParameter(uiParameterId(isKStation()?id:semanticId(id)));}
+
+namespace {
+struct EffectControl {
+ const char* id=nullptr;
+ int neutral=0,initial=0;
+ const char* kId=nullptr;
+ const char* parameterId(bool kStation)const{return kStation && kId?kId:id;}
+};
+constexpr std::array<std::array<EffectControl,2>,size_t(Processor::Effect::Count)> effectControls{{
+ {{{"delay",0,32,"delay_level"},{}}},
+ {{{"reverb",0,32,"reverb_level"},{}}},
+ {{{"chorus",0,32,"chorus_level"},{}}},
+ {{{"distortion_level",0,16},{}}},
+ {{{"eq_level",64,76},{"eq_depth",0,0}}},
+ {{{"pan_position",64,64},{"pan_depth",0,32}}},
+ {{{"vocoder_balance",0,32},{}}},
+}};
+}
+
+unsigned Processor::effectSlot()const{
+ if(isKStation())return 0;
+ return performanceMode()?2+currentPart():1;
+}
+
+uint64_t Processor::effectProgramRevision()const{
+ const std::lock_guard guard(controlMutex);
+ const auto state=ownedK?ownedK->editorState(false):ownedDevice?ownedDevice->editorState(false):std::nullopt;
+ return state?state->parts[state->performance?currentPart():0].revisions.program:0;
+}
+
+bool Processor::effectEnabled(Effect effect){
+ for(const auto& control:effectControls[size_t(effect)])
+  if(control.id)
+   if(auto* parameter=uiParameter(control.parameterId(isKStation())))
+    if(juce::roundToInt(parameter->convertFrom0to1(parameter->getValue()))!=control.neutral)return true;
+ return false;
+}
+
+void Processor::forgetEffectLevels(const juce::String& parameterId){
+ auto& slot=effectLevels[effectSlot()];
+ for(size_t index=0;index<effectControls.size();++index)
+  for(const auto& control:effectControls[index])
+   if(control.id && parameterId==control.id)slot[index].reset();
+}
+
+void Processor::toggleEffect(Effect effect){
+ if(!firmwareReady() || isFirmwareLoading())return;
+ const auto& controlsForEffect=effectControls[size_t(effect)];
+ auto& saved=effectLevels[effectSlot()][size_t(effect)];
+ EffectLevels current;
+ current.firmware=firmwareLoadRevision();
+ current.program=effectProgramRevision();
+ std::array<juce::RangedAudioParameter*,2> targets{};
+ std::array<size_t,2> editIndices{};
+ bool enabled=false;
+ for(size_t i=0;i<targets.size();++i){
+  const auto& control=controlsForEffect[i];
+  if(!control.id)continue;
+  const auto id=uiParameterId(control.parameterId(isKStation()));
+  targets[i]=parameters.getParameter(id);
+  const auto position=std::find(parameterIds.begin(),parameterIds.end(),id);
+  if(!targets[i] || position==parameterIds.end())return;
+  editIndices[i]=size_t(position-parameterIds.begin());
+  current.values[i]=juce::roundToInt(targets[i]->convertFrom0to1(targets[i]->getValue()));
+  current.editTimes[i]=editTime[editIndices[i]].load();
+  enabled|=current.values[i]!=control.neutral;
+ }
+ const bool restore=saved && saved->firmware==current.firmware && saved->program==current.program &&
+                    saved->editTimes==current.editTimes;
+ for(size_t i=0;i<targets.size();++i){
+  auto* parameter=targets[i];
+  if(!parameter)continue;
+  const auto& control=controlsForEffect[i];
+  const auto value=enabled?control.neutral:restore?saved->values[i]:control.initial;
+  if(value==current.values[i])continue;
+  parameter->beginChangeGesture();
+  parameter->setValueNotifyingHost(parameter->convertTo0to1(float(value)));
+  parameter->endChangeGesture();
+  current.editTimes[i]=editTime[editIndices[i]].load();
+ }
+ if(enabled)saved=current;
+ else saved.reset();
+}
+
 void Processor::processK(KEngine& engine,juce::AudioBuffer<float>& audio,juce::MidiBuffer& midi,const HostTiming& timing){
  baseLib::performance::Scope controlTiming(&performanceDiagnostics,baseLib::performance::Metric::Controls);
  const auto state=engine.editorState(true);

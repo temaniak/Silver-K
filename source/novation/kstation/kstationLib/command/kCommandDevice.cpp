@@ -14,8 +14,12 @@ using command::runtime::KCommandRuntime;
 
 class KCommandEngine final : public CommandAudioEngine {
 public:
-    KCommandEngine(const Rom& rom, const std::vector<uint8_t>& archive, double hostSampleRate)
+    KCommandEngine(const Rom& rom, const std::vector<uint8_t>& archive, double hostSampleRate, uint8_t startupVolume)
         : state_(command::readKCommandState(rom, archive)), flash_(state_.flash) {
+        // Keep the firmware boot gain. Apply the host value before the first
+        // note, then let any explicit volume in the archive take precedence.
+        if (startupVolume != 63)
+            state_.pending.insert(state_.pending.begin(), {uint8_t(0xb0 | state_.initial.channel), 7, startupVolume});
         if (!parameters_.bind(rom.data().data(), rom.data().size()))
             throw std::runtime_error("K immutable parameter table is invalid");
         bootKCommandDsp(physical_, rom.data());
@@ -83,12 +87,12 @@ private:
 };
 }
 
-KCommandDevice::KCommandDevice(Format format, Rom rom, std::vector<uint8_t> archive)
-    : CommandAudioDevice(format, [rom = std::move(rom), archive = std::move(archive)](Format f) {
+KCommandDevice::KCommandDevice(Format format, Rom rom, std::vector<uint8_t> archive, uint8_t startupVolume)
+    : CommandAudioDevice(format, [rom = std::move(rom), archive = std::move(archive), startupVolume](Format f) {
 #ifdef SILVER_P12_STATE_SIZE
         p12StateSizes("initialized", "K-factory", {{"immutable", "firmware_image", rom.data().capacity()},
                                                     {"archive", "configuration_at_start", archive.capacity()}});
 #endif
-        return std::make_unique<KCommandEngine>(rom, archive, f.sampleRate);
+        return std::make_unique<KCommandEngine>(rom, archive, f.sampleRate, startupVolume);
     }) {}
 }

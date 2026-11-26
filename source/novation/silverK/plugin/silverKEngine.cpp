@@ -203,9 +203,9 @@ std::string CommandEngine::failure() const {
 }
 
 KEngine::KEngine(const std::vector<uint8_t>& rom, double rate, int block,
-                 const std::vector<uint8_t>& state, unsigned floor)
+                 const std::vector<uint8_t>& state, unsigned floor, uint8_t startupVolume)
     : CommandEngine(std::make_unique<kstation::KCommandDevice>(
-                        Device::Format{rate, blockSize(block), floor}, kstation::Rom(rom), state),
+                        Device::Format{rate, blockSize(block), floor}, kstation::Rom(rom), state, startupVolume),
                     blockSize(block), rate), arpAutomationInterval(automationHoldoffFrames(rate)) {}
 
 bool KEngine::midi(const uint8_t* data, size_t size, uint32_t offset) noexcept {

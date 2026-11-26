@@ -20,6 +20,15 @@ bool Processor::updateSettings(const juce::NamedValueSet& edits,juce::String& er
  return true;
 }
 #if JUCE_WINDOWS
+bool Processor::prefersFontSmoothing() const {
+ const auto preference=juce::JSON::parse(settingsFile()).getProperty("fontSmoothing",true);
+ return !preference.isBool() || bool(preference);
+}
+bool Processor::setFontSmoothingPreference(bool enabled,juce::String& error) const {
+ juce::NamedValueSet edits;
+ edits.set("fontSmoothing",enabled);
+ return updateSettings(edits,error);
+}
 bool Processor::prefersOpenGLRenderer() const {
  const auto preference=juce::JSON::parse(settingsFile()).getProperty("openGLRenderer",false);
  return preference.isBool() && bool(preference);

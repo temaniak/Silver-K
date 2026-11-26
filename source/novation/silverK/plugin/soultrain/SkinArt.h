@@ -30,27 +30,6 @@ inline juce::Colour colour(const juce::var& values)
         .withAlpha(juce::jlimit(0.f,1.f,float(values[3])));
 }
 
-struct ControlShadow {
-    juce::Image image;
-    juce::Rectangle<float> bounds;
-    juce::Rectangle<int> area, face;
-
-    bool visibleIn(juce::Rectangle<int> clip) const
-    {
-        const auto overlap=area.getIntersection(clip);
-        // The raster is transparent inside the face. A repaint of only
-        // that area does not need to composite its own shadow.
-        return !overlap.isEmpty() && !face.contains(overlap);
-    }
-
-    void paint(juce::Graphics& g,float opacity=1.f) const
-    {
-        g.setOpacity(opacity);
-        g.drawImage(image,bounds);
-        g.setOpacity(1.f);
-    }
-};
-
 class SkinArt {
     const std::map<int,juce::Typeface::Ptr> inter;
 
@@ -59,7 +38,7 @@ public:
         : inter(loadInter(root.getChildFile("fonts"))),
           choiceFont(font(choiceFontSize,choiceFontWeight)),
           knob(SoulTrainKnob::Artwork::load(root.getChildFile("knob"))),
-          wave(WaveIndicator::Artwork::load(root.getChildFile("wave"),choiceFont)),
+          wave(WaveIndicator::Artwork::load(root.getChildFile("wave"),choiceFont.withPointHeight(choiceFontSize+2.f))),
           directory(root), manifest(juce::JSON::parse(root.getChildFile("sprites.json"))),
           controlStyles(juce::JSON::parse(root.getChildFile("controls.json")))
     {
@@ -76,12 +55,18 @@ public:
         size_t index=0;
         for (const auto* state:{"off","on","off-hover","on-hover"})
             indicatorArt[index++]=juce::ImageCache::getFromFile(directory.getChildFile("sprites/figma-led-"+juce::String(state)+".png"));
+        // Vector exports from Silver-K Export, layers 201:6063 and 201:6071.
+        historyIcons[0]=juce::Drawable::createFromImageFile(directory.getChildFile("sprites/figma-undo.svg"));
+        historyIcons[1]=juce::Drawable::createFromImageFile(directory.getChildFile("sprites/figma-redo.svg"));
     }
 
     juce::Font font(float size,int weight=400,bool lcd=false) const
     {
         return juce::Font(lcd?pixel:inter.at(juce::jlimit(4,7,(weight+50)/100)*100)).withPointHeight(size);
     }
+
+    bool fontSmoothing() const { return smoothText; }
+    void setFontSmoothing(bool enabled) { smoothText=enabled; }
 
     juce::String style(const char* kind,const juce::String& state) const
     {
@@ -90,6 +75,14 @@ public:
     juce::String lamp(int height,bool lit) const
     {
         return controlStyles["lamps"][juce::Identifier(juce::String(height))][lit?"on":"off"].toString();
+    }
+
+    void paintHistoryIcon(juce::Graphics& g,bool redo,juce::Rectangle<float> face,float opacity) const
+    {
+        if (const auto& icon=historyIcons[size_t(redo)]) {
+            const auto anchor=face.getCentre()-icon->getDrawableBounds().getCentre();
+            icon->drawAt(g,anchor.x,anchor.y,opacity);
+        }
     }
 
     static juce::Rectangle<float> indicatorBounds(juce::Rectangle<float> lens)
@@ -184,6 +177,8 @@ public:
 
 private:
     struct Sprite { juce::Image image; juce::Point<float> offset; std::map<int,juce::Image> resized{}; };
+    bool smoothText=true;
+    std::array<std::unique_ptr<juce::Drawable>,2> historyIcons;
 
     juce::Image renderButtonShadow(int width,int height) const
     {
@@ -260,31 +255,33 @@ class Caption {
 public:
     Caption(juce::Font f,juce::Rectangle<float> area,juce::Rectangle<float> clipArea,
             juce::Colour c,juce::String shadows={},float alpha=1.f,
-            juce::Justification alignment=juce::Justification::centredLeft)
+            juce::Justification alignment=juce::Justification::centredLeft,bool smooth=true)
         : font(std::move(f)), bounds(area), clip(clipArea), colour(c.withMultipliedAlpha(alpha)),
-          shadow(textShadows(shadows,alpha)), align(alignment) {}
+          shadow(textShadows(shadows,alpha)), align(alignment),smoothText(smooth) {}
 
     Caption(const SkinArt& art,const juce::var& data)
         : Caption(art.font(float(data["size"]),int(data["weight"]),data["font"].toString()=="pixel"),
                   rect(data["rect"]),rect(data["clip"]),soultrain::colour(data["colour"]),
-                  data["shadow"].toString(),float(data["opacity"]))
+                  data["shadow"].toString(),float(data["opacity"]),juce::Justification::centredLeft,art.fontSmoothing())
     {
         set(data["text"].toString());
     }
 
     Caption restyled(juce::Colour ink,const juce::String& shadows) const
     {
-        Caption result(font,bounds,clip,ink,shadows,1.f,align);
+        Caption result(font,bounds,clip,ink,shadows,1.f,align,smoothText);
         result.set(current);
         return result;
     }
 
-    void translate(juce::Point<float> delta)
+    void translate(juce::Point<float> delta,bool moveClip=false)
     {
         bounds+=delta;
+        if (moveClip && !clip.isEmpty()) clip+=delta;
         inkBounds+=delta;
         glyphs.moveRangeOfGlyphs(0,glyphs.getNumGlyphs(),delta.x,delta.y);
         glow.translate(delta);
+        sharp.clear();
     }
 
     void setCentredText(juce::String value,juce::Rectangle<float> area,const juce::String& shorter={})
@@ -301,6 +298,7 @@ public:
         if(value==current) return;
         current=value;
         glyphs.clear();
+        sharp.clear();
         const auto advance=font.getStringWidthFloat(value);
         auto x=bounds.getX();
         if(align.testFlags(juce::Justification::horizontallyCentred)) x+=std::max(0.f,(bounds.getWidth()-advance)*.5f);
@@ -349,6 +347,8 @@ public:
         return g.clipRegionIntersects(paintBounds());
     }
 
+    float textWidth() const { return font.getStringWidthFloat(current); }
+
     void draw(juce::Graphics& g,float travel=0.f,float opacity=1.f,bool includeGlow=true) const
     {
         juce::Graphics::ScopedSaveState save(g);
@@ -356,7 +356,7 @@ public:
         g.addTransform(juce::AffineTransform::translation(-travel,0.f));
         if(includeGlow) glow.draw(g,opacity);
         g.setColour(colour.withMultipliedAlpha(opacity));
-        glyphs.draw(g);
+        drawGlyphs(g,glyphs,smoothText,sharp);
     }
 
     juce::Rectangle<float> bounds;
@@ -371,5 +371,7 @@ private:
     juce::Justification align;
     juce::GlyphArrangement glyphs;
     CaptionGlow glow;
+    bool smoothText;
+    SharpGlyphMask sharp;
 };
 }

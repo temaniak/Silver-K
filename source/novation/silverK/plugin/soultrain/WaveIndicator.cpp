@@ -60,6 +60,7 @@ WaveIndicator::Artwork WaveIndicator::Artwork::load(const juce::File& directory,
         || !entries)
         throw std::runtime_error("Incomplete SoulTrain oscillator artwork");
     art.frame=readLayer(directory,json["frame"]);
+    art.shadow=ControlShadow::rounded(art.face,2.f,5,{0,3},juce::Colour(0x76000000));
     for (const auto& item:*entries)
         art.glyphs.push_back({int(item["raw"]),readLayer(directory,item),float(item["advance"])});
     for (const auto* model:{"K","KS"})
@@ -99,8 +100,8 @@ public:
     std::function<bool(const juce::KeyPress&)> onKey;
 };
 
-WaveIndicator::WaveIndicator(const Artwork& artwork, const Choices& available, unsigned oscillator, int raw)
-    : art(artwork), choices(available)
+WaveIndicator::WaveIndicator(const Artwork& artwork, const Choices& available, unsigned oscillator, int raw,bool smoothText)
+    : art(artwork), choices(available),smoothFont(smoothText)
 {
     if (choices.empty()) throw std::invalid_argument("A waveform selector needs options");
     const auto stem="OSC "+String(oscillator);
@@ -212,12 +213,13 @@ void WaveIndicator::paint(juce::Graphics& g)
 {
     juce::Graphics::ScopedSaveState save(g);
     g.addTransform(transform());
+    art.shadow.paint(g);
     drawLayer(g,art.frame);
-    const auto state=choiceState(isEnabled(),menuOpen || trigger->isDown() || previous->isDown() || next->isDown(),
+    const auto state=choiceState(isEnabled(),menuOpen || (trigger->isDown() && trigger->isMouseButtonDown()),
                                  isMouseOver(true) || keyboardFocus);
     if (glyph) drawLayer(g,glyph->art);
     choices[selected].caption.draw(g,captionBounds(art,glyph),juce::Justification::centredLeft,
-                                   choiceInk,1.f,choiceGlow(state));
+                                   choiceInk,1.f,ChoiceGlow::normal,smoothFont);
     paintChoiceFrame(g,art.face,state);
 }
 

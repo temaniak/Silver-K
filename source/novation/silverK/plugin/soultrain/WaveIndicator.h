@@ -43,11 +43,12 @@ public:
         juce::Point<float> label;
         float lineHeight = 20.f;
         Layer frame;
+        ControlShadow shadow;
         std::vector<Glyph> glyphs;
         std::map<juce::String,Choices> models;
     };
 
-    WaveIndicator(const Artwork&, const Choices&, unsigned oscillator, int value);
+    WaveIndicator(const Artwork&, const Choices&, unsigned oscillator, int value,bool smoothText=true);
     ~WaveIndicator() override;
 
     int value() const noexcept;
@@ -79,6 +80,7 @@ private:
 
     const Artwork& art;
     const Choices& choices;
+    const bool smoothFont;
     size_t selected = 0;
     std::unique_ptr<Input> trigger, previous, next;
     const Glyph* glyph = nullptr;

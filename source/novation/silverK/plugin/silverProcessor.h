@@ -76,6 +76,8 @@ bool isKStation()const{return kMode.load();}
  void savePreferences(bool flushEditorScale=false); // UI/cold paths only; never called by processBlock.
  void setEditorScaleFromResize(double);
 #if JUCE_WINDOWS
+ bool prefersFontSmoothing() const;
+ bool setFontSmoothingPreference(bool enabled,juce::String& error) const;
  bool prefersOpenGLRenderer() const;
  bool setOpenGLRendererPreference(bool enabled, juce::String& error) const;
 #endif
@@ -98,6 +100,10 @@ bool isKStation()const{return kMode.load();}
  const Control* spec(const juce::String&)const;
  juce::RangedAudioParameter* uiParameter(const juce::String&);
  juce::String uiParameterId(const juce::String& id)const;
+ enum class Effect { Delay, Reverb, Chorus, Distortion, EQ, Panning, Vocoder, Count };
+ bool effectEnabled(Effect);
+ void toggleEffect(Effect);
+ void forgetEffectLevels(const juce::String& parameterId);
  bool activatePatch(const pluginLib::patchDB::PatchPtr&,juce::String&);
  bool activatePatchForPart(const pluginLib::patchDB::PatchPtr&,unsigned,juce::String&);
  std::array<juce::String,4> partNames()const;
@@ -120,6 +126,24 @@ bool isKStation()const{return kMode.load();}
  static constexpr std::array<const char*,2> firmwareSwitchLabels{"Keep current patch","Recall last patch"};
  FirmwareSwitch firmwareSwitch()const{return firmwareSwitchMode.load();}
  void setFirmwareSwitch(FirmwareSwitch);
+ struct OutputGain {
+  enum class Balance : uint8_t { KSReference, Centered };
+  static constexpr int MinimumDb=-12, MaximumDb=12;
+  std::array<int8_t,2> manualDb{}; // K-Station, KS
+  Balance balance=Balance::KSReference;
+  bool match=false;
+
+  int effectiveDb(bool kStation)const noexcept{
+   if(!match)return manualDb[kStation?0:1];
+   if(balance==Balance::Centered)return kStation?-6:6;
+   return kStation?-12:0;
+  }
+  bool operator==(const OutputGain& other)const noexcept{
+   return manualDb==other.manualDb && balance==other.balance && match==other.match;
+  }
+ };
+ OutputGain outputGain()const noexcept{return outputGainSettings.load(std::memory_order_relaxed);}
+ void setOutputGain(OutputGain);
  bool setKSControllerMode(int,juce::String& error); // UI/control thread only.
  struct DrumEditInfo{
   int bank=0,note=-1;
@@ -233,6 +257,15 @@ private:
  std::atomic<bool> resetWire{false};
  std::array<std::atomic<int64_t>,TotalCount> awaiting;
  std::array<std::atomic<uint64_t>,TotalCount> editTime;
+ // Last enabled levels for the editor LEDs, scoped to the current sound.
+ struct EffectLevels {
+  std::array<int,2> values{};
+  std::array<uint64_t,2> editTimes{};
+  uint64_t firmware=0,program=0;
+ };
+ unsigned effectSlot()const;
+ uint64_t effectProgramRevision()const;
+ std::array<std::array<std::optional<EffectLevels>,size_t(Effect::Count)>,ks::PartCount+2> effectLevels;
  std::atomic<uint8_t> requestedDrumEditSlot{novation::controller::command::KSDrumEditMode::Off};
  std::atomic<uint64_t> drumParameterAddress{0};
  std::atomic<unsigned> selectedPart{0};
@@ -257,6 +290,12 @@ private:
  juce::String keptKProgramKey;
  juce::String ksDataHash;
  std::atomic<FirmwareSwitch> firmwareSwitchMode{FirmwareSwitch::KeepPatch};
+ static_assert(std::atomic<OutputGain>::is_always_lock_free);
+ std::atomic<OutputGain> outputGainSettings{OutputGain{}};
+ juce::SmoothedValue<float> outputGainRamp{1.f};
+ std::optional<int> appliedOutputGainDb;
+ double outputGainRampRate=0.;
+ void applyOutputGain(juce::AudioBuffer<float>&,bool kStation)noexcept;
  std::optional<FirmwareSound> captureFirmwareSound(juce::String&);
  bool loadK(const juce::File&,const kstation::Rom&,juce::String&);
  bool loadKS(const juce::File&,const juce::File&,const juce::File&,std::vector<uint8_t>,juce::String&);

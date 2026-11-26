@@ -1253,8 +1253,252 @@ static void nativeImports(Library& library,const juce::File& os,const juce::File
  }
  check(count>0,"No external A/X reference programs");std::cout<<"PASS: "<<count<<" A/X program conversions match original KS firmware synth bytes\n";
 }
+namespace {
+struct FirmwareAudioProbe {
+ Processor& processor;
+ juce::AudioBuffer<float> audio{2,256};
+ juce::MidiBuffer midi;
+
+ explicit FirmwareAudioProbe(Processor& p):processor(p){
+  midi.ensureSize(1024);
+  processor.setNonRealtime(true);
+  processor.prepareToPlay(48000,256);
+ }
+
+ void render(int blocks=1){
+  for(int i=0;i<blocks;++i){
+   audio.clear();
+   processor.processBlock(audio,midi);
+   midi.clear();
+  }
+ }
+
+ double level(){
+  render(112);
+  double power=0.;
+  for(int block=0;block<48;++block){
+   render();
+   for(int c=0;c<2;++c)for(int n=0;n<audio.getNumSamples();++n){
+    const double sample=audio.getSample(c,n);
+    check(std::isfinite(sample),"Non-finite audio after firmware change");
+    power+=sample*sample;
+   }
+  }
+  return std::sqrt(power/(48*256*2));
+ }
+
+ int channel() const {return 1+processor.midiChannel();}
+ void noteOn(){midi.addEvent(juce::MidiMessage::noteOn(channel(),60,uint8_t(100)),0);}
+ void noteOff(){midi.addEvent(juce::MidiMessage::noteOff(channel(),60),0);}
+
+ double play(){
+  noteOn();
+  const auto rms=level();
+  noteOff();
+  render(32);
+  return rms;
+ }
+};
+
+void outputGainChecks(const juce::File& k,const juce::File& ks,const juce::File& flash,
+                      const juce::File& wave,const juce::File& output){
+ using Gain=Processor::OutputGain;
+ const Gain manual{{-3,2}};
+ const Gain keepKS{manual.manualDb,Gain::Balance::KSReference,true};
+ const Gain centered{manual.manualDb,Gain::Balance::Centered,true};
+ const Gain limits{{12,-12}};
+ const auto checkLevel=[](const char* model,const char* phase,double reference,double level,int expected){
+  check(reference>1.e-5 && level>1.e-5,"Output Gain test needs an audible signal");
+  const double measured=20.*std::log10(level/reference);
+  std::cout<<"OUTPUT_GAIN "<<model<<" "<<phase<<" expected_db="<<expected<<" measured_db="<<measured<<'\n';
+  check(std::abs(measured-expected)<.08,"Output Gain did not reach the rendered signal");
+ };
+ const auto save=[&](Processor& p,const juce::String& name){
+  juce::MemoryBlock state;
+  p.getStateInformation(state);
+  check(state.getSize()>0 && output.getChildFile(name+".state").replaceWithData(state.getData(),state.getSize()),
+        "Save an isolated host test state");
+  return state;
+ };
+ Processor p;
+ FirmwareAudioProbe audio(p);
+ p.flashFile=flash;
+ p.bankFile=wave;
+ check(p.outputGain()==Gain{},"New instances must start at unity with Match off");
+ juce::String error;
+ for(bool useK:{true,false}){
+  const auto* model=useK?"K":"KS";
+  check(p.loadFirmware(useK?k:ks,error),error.toRawUTF8());
+  if(!useK)check(p.outputGain()==centered,"K to KS firmware switch must retain Output Gain settings");
+  auto sound=std::make_shared<Patch>();
+  sound->name=useK?"Init K-Station":"Init KS";
+  const auto init=initPatch(useK?Model::KStation:Model::KS);
+  sound->sysex.assign(init.begin(),init.end());
+  check(p.activatePatch(sound,error),error.toRawUTF8());
+  audio.render(128);
+  p.setOutputGain({});
+  const auto unityState=save(p,juce::String(model)+"-unity");
+  audio.noteOn();
+  const auto unity=audio.level();
+  const std::array<std::pair<const char*,Gain>,4> checks{{
+   {"manual",manual},{"ks-reference",keepKS},{"centered",centered},{"range",limits}
+  }};
+  for(const auto& [label,setting]:checks){
+   p.setOutputGain(setting);
+   check(p.outputGain()==setting,"Retain the manual values when choosing an automatic gain");
+   checkLevel(model,label,unity,audio.level(),setting.effectiveDb(useK));
+   if(setting.match)save(p,juce::String(model)+"-"+label);
+  }
+  p.setOutputGain(manual);
+  checkLevel(model,"match-off",unity,audio.level(),manual.effectiveDb(useK));
+  save(p,juce::String(model)+"-manual");
+  audio.noteOff();
+  audio.render(128);
+  p.setOutputGain(centered);
+  const auto stored=save(p,juce::String(model)+"-restore");
+
+  Processor reopened;
+  FirmwareAudioProbe reopenedAudio(reopened);
+  reopened.setStateInformation(stored.getData(),int(stored.getSize()));
+  check(reopened.isKStation()==useK && reopened.firmwareReady() && reopened.outputGain()==centered,
+        "Restore the chosen balance, firmware and both manual values");
+  checkLevel(model,"restored",unity,reopenedAudio.play(),centered.effectiveDb(useK));
+  reopened.setOutputGain(manual);
+  checkLevel(model,"restored-match-off",unity,reopenedAudio.play(),manual.effectiveDb(useK));
+
+  auto legacy=juce::AudioProcessor::getXmlFromBinary(unityState.getData(),int(unityState.getSize()));
+  check(bool(legacy),"Read the saved host state");
+  for(const auto* key:{"kOutputGainDb","ksOutputGainDb","matchFirmwareGain","firmwareGainBalance"})
+   legacy->removeAttribute(key);
+  juce::MemoryBlock oldState;
+  juce::AudioProcessor::copyXmlToBinary(*legacy,oldState);
+  reopened.setStateInformation(oldState.getData(),int(oldState.getSize()));
+  check(reopened.firmwareReady() && reopened.outputGain()==Gain{},"Older saved states must open at unity");
+  checkLevel(model,"legacy",unity,reopenedAudio.play(),0);
+ }
+ check(p.loadFirmware(k,error),error.toRawUTF8());
+ check(p.isKStation() && p.outputGain()==centered,"KS to K firmware switch must retain Output Gain settings");
+ std::cout<<"OUTPUT_GAIN PASS both models, saved states, and firmware switches\n";
+}
+
+bool firmwareStartupChecks(const juce::File& k,const juce::File& ks,const juce::File& flash,
+                           const juce::File& wave,int cycles){
+ bool passed=true;
+ constexpr double audible=1.e-5;
+ {
+  Processor p;
+  FirmwareAudioProbe audio(p);
+  juce::String error;
+  check(p.loadFirmware(k,error),error.toRawUTF8());
+  auto* volume=p.uiParameter("volume");
+  check(volume!=nullptr,"Find K-Station Volume");
+  const auto raw=[volume]{return juce::roundToInt(volume->convertFrom0to1(volume->getValue()));};
+  const auto set=[volume](int value){volume->setValueNotifyingHost(volume->convertTo0to1(float(value)));};
+  const int shown=raw();
+  audio.noteOn();
+  const auto untouched=audio.level();
+  set(96);
+  const auto reduced=audio.level();
+  set(127);
+  const auto after=audio.level();
+  audio.noteOff();
+  audio.render(32);
+  const double change=untouched>audible && after>audible?20.*std::log10(after/untouched):0.;
+  const bool ok=shown==127 && untouched>audible && after>audible && reduced<after && std::abs(change)<.35;
+  std::cout<<"FIRMWARE_VOLUME shown="<<shown<<" initial="<<untouched<<" adjusted96="<<reduced
+           <<" returned127="<<after<<" delta_db="<<change<<" "<<(ok?"PASS":"FAIL")<<'\n';
+  passed&=ok;
+  for(int value:{71,63,0}){
+   set(value);
+   audio.render(112);
+   const auto savedLevel=audio.play();
+   juce::MemoryBlock state;
+   p.getStateInformation(state);
+   check(state.getSize()>0,"Save K state with adjusted Volume");
+   Processor reopened;
+   FirmwareAudioProbe reopenedAudio(reopened);
+   reopened.setStateInformation(state.getData(),int(state.getSize()));
+   check(reopened.isKStation() && reopened.firmwareReady(),"Reopen saved K-Station instance");
+   reopened.refreshControls();
+   const auto* savedVolume=reopened.uiParameter("volume");
+   const auto restored=reopenedAudio.play();
+   const auto shown=juce::roundToInt(savedVolume->convertFrom0to1(savedVolume->getValue()));
+   const bool sameLevel=value==0?savedLevel<audible && restored<audible:
+       savedLevel>audible && restored>audible && std::abs(20.*std::log10(restored/savedLevel))<.35;
+   const bool recalled=shown==value && sameLevel;
+   std::cout<<"FIRMWARE_VOLUME_RECALL value="<<value<<" shown="<<shown<<" before="<<savedLevel
+            <<" reopened="<<restored<<" "<<(recalled?"PASS":"FAIL")<<'\n';
+   passed&=recalled;
+  }
+ }
+ for(const auto policy:{Processor::FirmwareSwitch::KeepPatch,Processor::FirmwareSwitch::RecallLast}){
+  for(const juce::String preset:{"startup","init-ks","init-k","selected"}){
+   Processor p;
+   FirmwareAudioProbe audio(p);
+   juce::String error;
+   p.flashFile=flash;
+   p.bankFile=wave;
+   p.setFirmwareSwitch(policy);
+   const bool startWithK=preset=="init-k" || preset=="selected";
+   check(p.loadFirmware(startWithK?k:ks,error),error.toRawUTF8());
+   audio.render(128);
+   const auto selectSound=[&](bool useK){
+    auto sound=std::make_shared<Patch>();
+    sound->name=preset=="selected"?"Switch probe":useK?"Init K-Station":"Init KS";
+    const auto init=initPatch(useK?Model::KStation:Model::KS);
+    sound->sysex.assign(init.begin(),init.end());
+    if(preset=="selected" && useK)sound->sysex[13+46]=94;
+    check(p.activatePatch(sound,error),error.toRawUTF8());
+   };
+   if(preset!="startup")selectSound(startWithK);
+   const auto startingLevel=audio.play();
+   check(startingLevel>audible,"The starting firmware must respond to MIDI");
+   std::cout<<"FIRMWARE_START policy="<<int(policy)<<" preset="<<preset<<" k="<<startWithK
+            <<" rms="<<startingLevel<<" channel="<<audio.channel()<<'\n';
+   for(int i=0;i<cycles;++i){
+    const bool wantK=(i%2==0)!=startWithK;
+    if(i%2==0){audio.noteOn();audio.render(8);}
+    if(preset!="startup" && i%3==0)selectSound(!wantK);
+    const auto revision=p.firmwareLoadRevision();
+    const auto start=std::chrono::steady_clock::now();
+    check(p.beginFirmwareLoad(wantK?k:ks),"Start a firmware selection");
+    check(!p.beginFirmwareLoad(wantK?ks:k),"Decline a second selection during the active load");
+    while(!p.finishFirmwareLoad(error)){
+     check(std::chrono::steady_clock::now()-start<std::chrono::seconds(20),"Firmware selection timed out");
+     audio.render(2);
+     std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+    const bool ready=error.isEmpty() && p.firmwareLoadRevision()==revision+1 &&
+                     p.firmwareReady() && p.isKStation()==wantK;
+    if(ready && i%2==0)audio.noteOff();
+    const auto rms=ready?audio.play():0.;
+    const bool ok=ready && rms>audible;
+    std::cout<<"FIRMWARE_SWITCH policy="<<int(policy)<<" preset="<<preset<<" step="<<i
+             <<" target="<<(wantK?"K":"KS")<<" channel="<<audio.channel()<<" rms="<<rms<<" ms="<<milliseconds
+             <<" "<<(ok?"PASS":"FAIL")<<" status="<<(ready?p.status():error)<<'\n';
+    passed&=ok;
+    if(!ready)break;
+   }
+  }
+ }
+ return passed;
+}
+}
+
 int main(int argc,char** argv){std::cout<<std::unitbuf;std::cerr<<std::unitbuf;try{
  juce::ScopedJuceInitialiser_GUI gui;const auto root=juce::File(juce::SystemStats::getEnvironmentVariable("SILVER_K_DATA",juce::File::getSpecialLocation(juce::File::tempDirectory).getFullPathName())).getChildFile("workflow-"+juce::Uuid().toString());check(root.createDirectory().wasOk(),"Test folder");
+ if(juce::SystemStats::getEnvironmentVariable("SILVER_TEST_OUTPUT_GAIN",{})=="1"){
+  check(argc>=5,"Output Gain check requires K OS, KS OS, KS Data and Wave ROM");
+  outputGainChecks(juce::File(argv[1]),juce::File(argv[2]),juce::File(argv[3]),juce::File(argv[4]),root);
+  return 0;
+ }
+ if(juce::SystemStats::getEnvironmentVariable("SILVER_TEST_FIRMWARE_STARTUP",{}).isNotEmpty()){
+  check(argc>=5,"Firmware startup check requires K OS, KS OS, KS Data and Wave ROM");
+  const auto cycles=juce::SystemStats::getEnvironmentVariable("SILVER_TEST_FIRMWARE_SWITCHES","6").getIntValue();
+  check(cycles>0 && cycles<=100,"Firmware switch count must be between 1 and 100 per test case");
+  return firmwareStartupChecks(juce::File(argv[1]),juce::File(argv[2]),juce::File(argv[3]),juce::File(argv[4]),cycles)?0:1;
+ }
  queueChecks();{Library library(root.getChildFile("parse-db"));importChecks(library);drumParserChecks(library);vStationChecks(library);vStationProgramChecks(library);namingChecks(library);}cacheMigrationChecks(root);
  if(argc>=6 && !juce::SystemStats::getEnvironmentVariable("SILVER_TEST_IMPORTS_ONLY",{}).isEmpty()){Library library(root.getChildFile("reference-db"));nativeImports(library,juce::File(argv[2]),juce::File(argv[4]),juce::File(argv[3]),juce::File(argv[5]));return 0;}
  const bool browserOnly=!juce::SystemStats::getEnvironmentVariable("SILVER_TEST_BROWSER_ONLY",{}).isEmpty();

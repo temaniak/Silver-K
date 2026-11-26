@@ -11,17 +11,12 @@ inline constexpr auto choiceMenuOpenProperty="soulTrainChoiceMenuOpen";
 inline const juce::Colour choiceInk(0xff84ddf8);
 
 enum class ChoiceState { normal, hover, open };
-enum class ChoiceGlow { none, normal, strong };
+enum class ChoiceGlow { none, normal };
 
 inline ChoiceState choiceState(bool enabled,bool pressedOrOpen,bool hovered)
 {
     if (!enabled) return ChoiceState::normal;
     return pressedOrOpen?ChoiceState::open:hovered?ChoiceState::hover:ChoiceState::normal;
-}
-
-inline ChoiceGlow choiceGlow(ChoiceState state)
-{
-    return state==ChoiceState::open?ChoiceGlow::strong:ChoiceGlow::normal;
 }
 
 inline void paintChoiceFrame(juce::Graphics& g,juce::Rectangle<float> bounds,ChoiceState state,
@@ -61,10 +56,12 @@ public:
         outline.clear();
         glyphs.createPath(outline);
         glow.reset();
+        sharp.clear();
     }
 
     void draw(juce::Graphics& g,juce::Rectangle<float> bounds,juce::Justification alignment,
-              juce::Colour ink=choiceInk,float opacity=1.f,ChoiceGlow illumination=ChoiceGlow::normal) const
+              juce::Colour ink=choiceInk,float opacity=1.f,ChoiceGlow illumination=ChoiceGlow::normal,
+              bool smooth=true) const
     {
         if (outline.isEmpty() || bounds.isEmpty()) return;
         auto x=bounds.getX();
@@ -80,11 +77,11 @@ public:
             static const std::vector<TextShadow> shadows{{choiceInk,0.f,0.f,6.f}};
             if (!glow) glow.emplace(outline,shadows);
             glow->draw(g,opacity);
-            if (illumination==ChoiceGlow::strong) glow->draw(g,opacity*.7f);
         }
         // Fill the outlines at the current device scale, including fractional zoom.
         g.setColour(ink.withMultipliedAlpha(opacity));
-        g.fillPath(outline);
+        if (smooth) g.fillPath(outline);
+        else sharp.draw(g,[this]{return outline;});
     }
 
 private:
@@ -92,6 +89,7 @@ private:
     float availableWidth=0.f,baseline=0.f,advance=0.f;
     juce::Path outline;
     mutable std::optional<CaptionGlow> glow;
+    SharpGlyphMask sharp;
 };
 
 }

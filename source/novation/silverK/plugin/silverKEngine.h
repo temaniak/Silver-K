@@ -68,7 +68,7 @@ class KEngine final : public CommandEngine {
 public:
     using CommandEngine::editorState;
     KEngine(const std::vector<uint8_t>& rom, double rate, int block,
-            const std::vector<uint8_t>& state, unsigned floor);
+            const std::vector<uint8_t>& state, unsigned floor, uint8_t startupVolume);
     bool midi(const uint8_t*, size_t, uint32_t offset = 0) noexcept;
     bool patch(std::array<uint8_t, 128>&, bool audio = false) const noexcept;
     static constexpr const char* controllerBackend() { return "native-k-command"; }

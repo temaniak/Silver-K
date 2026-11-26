@@ -136,11 +136,10 @@ void checkChoiceFrameStates(SoulTrainJuce& ui,juce::Component& trigger,const juc
     const auto pressed=capture();
     require(distance(top(pressed),juce::Colour(0xff92a8bf))<=4 &&
             top(pressed).getRed()>top(hover).getRed()+12,"Use the lighter open reference on mouse-down");
-    int strongerGlow=0;
     for (auto y=5;y<idle.getHeight()-5;++y)
         for (auto x=5;x<idle.getWidth()-5;++x)
-            if (int(pressed.getPixelAt(x,y).getBlue())>int(idle.getPixelAt(x,y).getBlue())+2) ++strongerGlow;
-    require(strongerGlow>20,"Increase the caption glow inside the pressed box");
+            require(distance(pressed.getPixelAt(x,y),idle.getPixelAt(x,y))<=2,
+                    "Keep the caption and its glow steady on mouse-down");
 
     button->onClick();
     button->setState(juce::Button::buttonNormal);
@@ -173,7 +172,7 @@ void checkChoiceFrameStates(SoulTrainJuce& ui,juce::Component& trigger,const juc
     g.drawImageAt(menu,stride*2,open.getHeight()+4);
     auto png=output.getChildFile(ui.currentScene()+"-choice-states.png").createOutputStream();
     require(png && juce::PNGImageFormat().writeImageToStream(states,*png),"Save the rendered choice states");
-    std::cout<<"PASS: SVG choice gradient, 15% hover, matched open frames, glow and reset after selection\n";
+    std::cout<<"PASS: choice frame hover and press, stable caption glow, and reset after selection\n";
 }
 
 void checkWaveMenuWidth(SoulTrainJuce& ui,bool kStation) {
@@ -252,6 +251,280 @@ void flush(Processor& processor,int blocks=24) {
     }
     processor.refreshControls();
     pump();
+}
+
+void checkEditorPolish(SoulTrainJuce& ui,Processor& processor,Browser& browser,const juce::File& output,
+                       const juce::File& k,const juce::File& ks) {
+    const auto write=[&](const String& name,const juce::Image& image) {
+        auto stream=output.getChildFile(name+".png").createOutputStream();
+        require(stream && juce::PNGImageFormat().writeImageToStream(image,*stream),"Save "+name);
+    };
+    const auto screen=[&](const String& name,juce::Rectangle<int> bounds,float scale=1.f) {
+        write(name,ui.createComponentSnapshot(bounds,true,scale));
+    };
+    const auto strip=[&](const String& name,const std::vector<juce::Image>& frames) {
+        const auto width=frames.front().getWidth(),height=frames.front().getHeight();
+        juce::Image image(juce::Image::RGB,(width+8)*int(frames.size())-8,height,true);
+        juce::Graphics g(image);
+        g.fillAll(juce::Colour(0xff202630));
+        for (size_t i=0;i<frames.size();++i) g.drawImageAt(frames[i],int(i)*(width+8),0);
+        write(name,image);
+    };
+    const auto value=[&](const String& id) {
+        auto* p=processor.uiParameter(processor.isKStation() && id=="delay"?String("delay_level"):id);
+        require(p!=nullptr,"Find review parameter "+id);
+        return juce::roundToInt(p->convertFrom0to1(p->getValue()));
+    };
+    const auto set=[&](const String& id,int amount) {
+        auto* p=processor.uiParameter(processor.isKStation() && id=="delay"?String("delay_level"):id);
+        require(p!=nullptr,"Find review parameter "+id);
+        p->setValueNotifyingHost(p->convertTo0to1(float(amount)));
+    };
+    const auto waitFor=[&](const auto& predicate,const String& description) {
+        for (int i=0;i<100;++i) {
+            browser.pollLibrary();
+            ui.refreshBrowser();
+            if (predicate()) return;
+            pump(.025);
+        }
+        require(false,description);
+    };
+
+    String error;
+    for (const auto& firmware:{k,ks}) {
+        require(processor.loadFirmware(firmware,error),error);
+        flush(processor,96);
+        require(ui.showPage("Setup") && ui.showPage("Main"),"Open Main for the editor review");
+        const String model=processor.isKStation()?"K":"KS";
+        for (const auto* name:{"Undo","Redo"}) {
+            const auto* button=find(ui,name,false);
+            require(button && !button->isEnabled(),"Disable unavailable history command "+String(name));
+        }
+        screen(model+"-main",ui.getLocalBounds(),1.5f);
+        screen(model+"-header",{380,19,1080,86},1.5f);
+        screen(model+"-status",{16,910,610,32},2.f);
+        screen(model+"-fm-envelope",{25,542,540,142},1.5f);
+        const auto captureButtonStates=[&](const String& title,const String& file) {
+            auto* button=dynamic_cast<juce::Button*>(find(ui,title,false));
+            require(button && button->isEnabled(),"Find the control "+title);
+            const auto area=ui.getLocalArea(button,button->getLocalBounds()).expanded(5);
+            std::vector<juce::Image> frames;
+            for (const auto state:{juce::Button::buttonNormal,juce::Button::buttonOver,juce::Button::buttonDown,
+                                  juce::Button::buttonOver}) {
+                button->setState(state);
+                frames.push_back(ui.createComponentSnapshot(area,true,2.f));
+            }
+            button->setState(juce::Button::buttonNormal);
+            strip(model+"-"+file,frames);
+        };
+        captureButtonStates("Next preset","preset-button-states");
+        captureButtonStates("Voices options","gear-states");
+        if (!processor.isKStation()) captureButtonStates("Arpeggiator options","arp-gear-states");
+
+        require(find(ui,"effectLed:Delay",true) && find(ui,"effectLed:EQ",true),"Expose separate LED actions");
+        set("delay",47);
+        flush(processor,32);
+        const auto fx=juce::Rectangle<int>{862,695,600,79};
+        const auto enabled=ui.createComponentSnapshot(fx,true,1.5f);
+        press(ui,"Toggle Delay");
+        require(value("delay")==0 && !processor.effectEnabled(Processor::Effect::Delay),"LED disables Delay");
+        const auto disabled=ui.createComponentSnapshot(fx,true,1.5f);
+        press(ui,"Toggle Delay");
+        require(value("delay")==47,"Restore the previous delay level");
+        press(ui,"Toggle Delay");
+        set("delay",19);
+        pump(.025);
+        set("delay",0);
+        press(ui,"Toggle Delay");
+        require(value("delay")==32,"Forget a muted level after it was edited");
+        set("eq_level",83);
+        set("eq_depth",27);
+        press(ui,"Toggle EQ");
+        require(value("eq_level")==64 && value("eq_depth")==0,"Neutralize both EQ controls");
+        press(ui,"Toggle EQ");
+        require(value("eq_level")==83 && value("eq_depth")==27,"Restore both EQ controls");
+        strip(model+"-effect-led",{enabled,disabled});
+
+        auto* fader=dynamic_cast<juce::Slider*>(find(ui,"1:attack",true));
+        require(fader!=nullptr,"Find the envelope fader");
+        const auto faderArea=ui.getLocalArea(fader,fader->getLocalBounds()).expanded(4);
+        fader->setValue(0,juce::sendNotificationSync);
+        pump(.15);
+        const auto start=ui.createComponentSnapshot(faderArea,true,2.f);
+        fader->setValue(127,juce::sendNotificationSync);
+        pump(.026);
+        const auto middle=ui.createComponentSnapshot(faderArea,true,2.f);
+        pump(.13);
+        const auto end=ui.createComponentSnapshot(faderArea,true,2.f);
+        const auto different=[](const auto& a,const auto& b) {
+            for (int y=0;y<a.getHeight();++y)
+                for (int x=0;x<a.getWidth();++x)
+                    if (a.getPixelAt(x,y)!=b.getPixelAt(x,y)) return true;
+            return false;
+        };
+        require(different(start,middle) && different(middle,end),"Fader renders an intermediate position");
+        strip(model+"-fader-motion",{start,middle,end});
+        fader->setValue(57,juce::sendNotificationSync);
+        pump(.15);
+        strip(model+"-fader-shadow",{start,ui.createComponentSnapshot(faderArea,true,2.f),end});
+
+        auto* waveform=dynamic_cast<soultrain::WaveIndicator*>(find(ui,"OSC 1 Waveform",false));
+        require(waveform!=nullptr,"Find oscillator waveform");
+        const auto waveArea=ui.getLocalArea(waveform,waveform->getLocalBounds()).expanded(2);
+        const auto waveFace=ui.getLocalArea(waveform,waveform->faceBounds()).getSmallestIntegerContainer();
+        const juce::Rectangle<int> border{waveFace.getCentreX(),waveFace.getY()+1,1,1};
+        auto* arrow=dynamic_cast<juce::Button*>(find(*waveform,"soultrain-wave-next",true));
+        require(arrow!=nullptr,"Find the oscillator arrow");
+        const auto resting=ui.createComponentSnapshot(border).getPixelAt(0,0);
+        arrow->setState(juce::Button::buttonDown);
+        const auto stepping=ui.createComponentSnapshot(border).getPixelAt(0,0);
+        arrow->setState(juce::Button::buttonNormal);
+        require(stepping==resting,"Keep the waveform frame steady when stepping by arrow");
+        const auto previousWave=waveform->value();
+        press(ui,"OSC 1 Next waveform");
+        require(waveform->value()!=previousWave,"Step through waveform choices");
+        screen(model+"-oscillator-wave",waveArea,2.f);
+
+        auto* canvas=find(ui,"soulTrainJuce",true);
+        require(canvas!=nullptr,"Find the native editor canvas");
+        const juce::Point<float> point{911.f,240.f};
+        const auto enter=[&](const String& text,int expected,bool captureEntry=false) {
+            const auto now=juce::Time::getCurrentTime();
+            canvas->mouseDoubleClick(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(),point,
+                juce::ModifierKeys::leftButtonModifier,1.f,0.f,0.f,0.f,0.f,canvas,canvas,now,point,now,2,false));
+            auto* number=dynamic_cast<juce::TextEditor*>(find(ui,"soultrain-parameter-entry",true));
+            require(number && number->findColour(juce::TextEditor::backgroundColourId).isTransparent(),
+                    "Edit the value on the existing LCD");
+            require(number->getHighlightedRegion().getLength()==number->getText().length(),"Select the existing number");
+            if (captureEntry) {
+                const juce::Rectangle<int> lcd{375,17,315,89};
+                auto* caret=find(*number,"soultrain-lcd-caret",true,false);
+                require(caret && number->hasKeyboardFocus(false) && caret->isVisible(),
+                        "Give the LCD entry a focused block caret");
+                const auto digitWidth=juce::roundToInt(number->getFont().getStringWidthFloat("0"));
+                require(number->getCaretPosition()==number->getTotalNumChars() && caret->getWidth()==digitWidth &&
+                        caret->getHeight()>digitWidth,"Place the block after the selected value");
+                screen(model+"-inline-value",lcd,2.f);
+                const auto lit=ui.createComponentSnapshot(lcd,true,2.f);
+                for (int i=0;i<25 && caret->isVisible();++i) pump(.025);
+                require(number->hasKeyboardFocus(false) && !caret->isVisible(),"Blink the focused LCD block off");
+                const auto dark=ui.createComponentSnapshot(lcd,true,2.f);
+                require(different(lit,dark),"Render distinct LCD blink phases");
+                for (int i=0;i<25 && !caret->isVisible();++i) pump(.025);
+                require(caret->isVisible(),"Blink the LCD block back on");
+                strip(model+"-lcd-caret",{lit,dark});
+
+                number->setCaretPosition(0);
+                const auto first=ui.getLocalArea(caret,caret->getLocalBounds());
+                number->setCaretPosition(1);
+                const auto second=ui.getLocalArea(caret,caret->getLocalBounds());
+                require(first.getWidth()==second.getX()-first.getX() && caret->isVisible(),
+                        "Move the LCD block to the next character cell");
+                screen(model+"-lcd-caret-inside",lcd,2.f);
+            }
+            number->setText(text,false);
+            number->onReturnKey();
+            pump();
+            require(value("cutoff")==expected,"Commit or clamp the typed Cutoff value");
+        };
+        enter("52",52,true);
+        enter("999999999999999999999999",127);
+        screen(model+"-value-limit",{375,17,315,89},2.f);
+        enter("-8",0);
+
+        press(ui,"Delay sync rate");
+        auto* sync=find(ui,"soulTrainPicker",true);
+        require(sync && find(*sync,"1/4 t",false) && find(*sync,"1/4-d",false) && find(*sync,"2 bars",false),
+                "Show readable triplet and dotted divisions");
+        screen(model+"-sync-menu",ui.getLocalArea(sync,sync->getLocalBounds()).expanded(6),1.5f);
+        require(sync->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),"Close the Sync menu");
+        pump();
+        std::cout<<"PASS: "<<model<<" fader motion, oscillator step, inline value, Sync labels and FX level recall\n";
+    }
+
+    require(processor.setPerformanceMode(true,error),error);
+    flush(processor,224);
+    require(processor.performanceMode(),"Enter KS Performance");
+    processor.selectPart(0);
+    set("delay",44);
+    processor.toggleEffect(Processor::Effect::Delay);
+    processor.selectPart(1);
+    set("delay",72);
+    processor.toggleEffect(Processor::Effect::Delay);
+    processor.selectPart(0);
+    processor.toggleEffect(Processor::Effect::Delay);
+    require(value("delay")==44,"Restore Delay on KS part 1");
+    processor.selectPart(1);
+    processor.toggleEffect(Processor::Effect::Delay);
+    require(value("delay")==72,"Restore Delay independently on KS part 2");
+    require(processor.setPerformanceMode(false,error),error);
+    flush(processor,224);
+    std::cout<<"PASS: KS Performance keeps effect recall separate per part\n";
+
+    require(ui.showPage("Extra"),"Open KS Extra");
+    press(ui,"noise type");
+    auto* noise=find(ui,"soulTrainPicker",true);
+    require(noise && find(*noise,"High-pass",false) && find(*noise,"Band-pass",false),"Show full noise filter names");
+    screen("KS-noise-menu",ui.getLocalArea(noise,noise->getLocalBounds()).expanded(18),2.f);
+    press(*noise,"Band-pass");
+    require(value("noise_type")==2,"Select KS Band-pass noise");
+    screen("KS-noise-selected",{720,351,135,84},2.f);
+
+    require(ui.showPage("Browser"),"Open the Browser for path management");
+    const auto library=output.getParentDirectory().getChildFile("Review preset library");
+    require(library.createDirectory().wasOk(),"Create the review library");
+    const auto patch=library.getChildFile("Review Keys.silver-k");
+    const auto encoded=encodeNativePatch(initPatch(silverK::Model::KS),"Review Keys");
+    require(!encoded.empty() && patch.replaceWithData(encoded.data(),encoded.size()),"Write a generated preset fixture");
+    processor.patchLibrary.addPath(library);
+    const auto lookup=[&]() {
+        const auto snapshot=browserData(browser);
+        if (const auto* paths=snapshot["presetPaths"].getArray())
+            for (const auto& path:*paths) if (path["path"].toString()==library.getFullPathName()) return path;
+        return var{};
+    };
+    waitFor([&]{return lookup().isObject();},"Index the connected preset folder");
+    press(ui,String::fromUTF8("Paths…"));
+    auto* pathPanel=find(ui,"soulTrainPresetPaths",true);
+    auto* list=dynamic_cast<juce::ListBox*>(find(ui,"soulTrainPresetPathsList",true));
+    require(pathPanel && list,"Open the preset path list");
+    const auto row=[&]{
+        for (int i=0;i<list->getListBoxModel()->getNumRows();++i)
+            if (list->getListBoxModel()->getNameForRow(i)==library.getFullPathName()) return i;
+        return -1;
+    }();
+    require(row>=0,"Find the connected preset folder in the panel");
+    list->selectRow(row);
+    screen("KS-browser-paths",ui.getLocalBounds(),1.f);
+    const auto action=[&](int index) {
+        auto* button=dynamic_cast<juce::Button*>(find(*pathPanel,"preset-path-action-"+String(index),true));
+        require(button && button->isEnabled() && button->onClick,"Find the preset paths action");
+        button->onClick();
+        pump();
+    };
+    action(1);
+    waitFor([&]{return lookup().isObject() && !bool(lookup()["active"]);},"Disable the preset folder");
+    action(1);
+    waitFor([&]{return bool(lookup()["active"]);},"Restore the enabled preset folder");
+    action(2);
+    waitFor([&]{return lookup().isVoid();},"Disconnect the preset folder");
+    require(patch.existsAsFile(),"Keep the original preset file after disconnecting a folder");
+    action(3);
+    press(ui,"Columns");
+    auto* columns=find(ui,"soulTrainPicker",true);
+    require(columns!=nullptr,"Open the Columns menu");
+    screen("KS-browser-columns",ui.getLocalArea(columns,columns->getLocalBounds()).expanded(4),1.5f);
+    require(columns->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),"Close Columns");
+    pump();
+
+    require(ui.showPage("Setup"),"Open Setup for the font review");
+#if JUCE_MAC
+    require(find(ui,"Skin",false) && find(ui,"Interface size",false) && !find(ui,"Font smoothing",false),
+            "Keep the stock macOS graphics settings");
+#endif
+    screen("KS-setup",ui.getLocalBounds(),1.f);
+    screen("KS-setup-font",{44,172,920,116},1.5f);
+    std::cout<<"PASS: blinking LCD block, KS noise labels, preset path enable/disable/remove, and macOS Setup\n";
 }
 
 void checkKControlRouting(SoulTrainJuce& ui,Processor& processor,const juce::File& firmware) {
@@ -1561,6 +1834,74 @@ void checkFirmwareOptions(SoulTrainJuce& ui,Processor& processor,const juce::Fil
     std::cout<<"PASS: both switch modes in "<<(processor.isKStation()?"K-Station":"KS")<<" Setup\n";
 }
 
+void checkOutputGainControls(Processor& processor,const juce::File& output) {
+    using Balance=Processor::OutputGain::Balance;
+    const String model=processor.isKStation()?"K":"KS";
+    std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+    juce::DocumentWindow window("Silver-K Output Gain",juce::Colours::black,0);
+    window.setContentNonOwned(editor.get(),true);
+    window.setVisible(true);
+    auto* ui=dynamic_cast<SoulTrainJuce*>(find(*editor,"soulTrainNative",true));
+    require(ui && ui->showPage("Setup"),"Open the actual Output Gain panel");
+    auto* k=dynamic_cast<juce::Slider*>(find(*ui,"kOutputGain",true));
+    auto* ks=dynamic_cast<juce::Slider*>(find(*ui,"ksOutputGain",true));
+    auto* match=dynamic_cast<juce::ToggleButton*>(find(*ui,"matchFirmwareGain",true));
+    auto* reference=dynamic_cast<juce::TextButton*>(find(*ui,"gainBalanceKSReference",true));
+    auto* center=dynamic_cast<juce::TextButton*>(find(*ui,"gainBalanceCentered",true));
+    require(k && ks && match && reference && center,"Find both gain controls and both Match choices");
+    const auto checkControls=[&](int kDb,int ksDb,bool matched,Balance balance){
+        const auto settings=processor.outputGain();
+        require(k->getValue()==kDb && ks->getValue()==ksDb &&
+                settings.effectiveDb(true)==kDb && settings.effectiveDb(false)==ksDb,
+                "Expected Output Gain "+String(kDb)+"/"+String(ksDb)+", sliders read "+
+                String(k->getValue())+"/"+String(ks->getValue())+" and Match reads "+String(int(settings.match)));
+        require(match->getToggleState()==matched && settings.match==matched && settings.balance==balance &&
+                k->isEnabled()==!matched && ks->isEnabled()==!matched &&
+                reference->isEnabled()==matched && center->isEnabled()==matched &&
+                reference->getToggleState()==(matched && balance==Balance::KSReference) &&
+                center->getToggleState()==(matched && balance==Balance::Centered),
+                "Match must switch from the two manual controls to one balance");
+    };
+    const auto click=[](juce::Button& button){
+        const auto now=juce::Time::getCurrentTime();
+        const auto centre=button.getLocalBounds().getCentre().toFloat();
+        const auto mouse=[&](juce::ModifierKeys modifiers){
+            return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(),centre,modifiers,
+                                    1.f,0.f,0.f,0.f,0.f,&button,&button,now,centre,now,1,false);
+        };
+        juce::Component& target=button;
+        target.mouseDown(mouse(juce::ModifierKeys::leftButtonModifier));
+        target.mouseUp(mouse({}));
+        pump();
+    };
+    const auto captureState=[&](const String& state){
+        const auto image=editor->createComponentSnapshot(editor->getLocalBounds());
+        auto stream=output.getChildFile(model+"-Output-Gain-"+state+".png").createOutputStream();
+        require(image.isValid() && stream && juce::PNGImageFormat().writeImageToStream(image,*stream),
+                "Capture Output Gain "+state);
+    };
+    checkControls(0,0,false,Balance::KSReference);
+    require(k->getMinimum()==-12 && k->getMaximum()==12 && k->getInterval()==1 &&
+            ks->getMinimum()==-12 && ks->getMaximum()==12 && ks->getInterval()==1,"Both sliders use 1 dB steps from -12 to +12");
+    k->setValue(-3,juce::sendNotificationSync);
+    ks->setValue(2,juce::sendNotificationSync);
+    checkControls(-3,2,false,Balance::KSReference);
+    captureState("manual");
+    click(*match);
+    checkControls(-12,0,true,Balance::KSReference);
+    captureState("ks-reference");
+    click(*center);
+    checkControls(-6,6,true,Balance::Centered);
+    captureState("centered");
+    click(*reference);
+    checkControls(-12,0,true,Balance::KSReference);
+    click(*match);
+    checkControls(-3,2,false,Balance::KSReference);
+    require(ui->showPage("Main") && !find(*ui,"firmwareOutputGain",true),"Output Gain appears in Setup only");
+    window.clearContentComponent();
+    std::cout<<"OUTPUT_GAIN_UI "<<model<<" PASS manual sliders, both balances, and manual restore\n";
+}
+
 void checkEnvelopeFader(SoulTrainJuce& ui,Processor& processor) {
     require(ui.showPage("Main"),"Open Main for the envelope fader test");
     auto* fader=dynamic_cast<juce::Slider*>(find(ui,"1:attack",true));
@@ -2460,6 +2801,19 @@ int run(char** argv) {
     const juce::File data(juce::SystemStats::getEnvironmentVariable("SILVER_K_DATA",""));
     require(data!=juce::File{} && data.createDirectory().wasOk(),"Set isolated SILVER_K_DATA");
     require(output.createDirectory().wasOk(),"Create capture output");
+    if(juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_OUTPUT_GAIN_TEST",{})=="1") {
+        for(const auto& firmware:{k,ks}) {
+            Processor processor;
+            processor.prepareToPlay(48000,256);
+            processor.setNonRealtime(true);
+            processor.flashFile=flash;
+            processor.bankFile=wave;
+            String error;
+            require(processor.loadFirmware(firmware,error),error);
+            checkOutputGainControls(processor,output);
+        }
+        return 0;
+    }
     if(juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_DRUM_COLD_START",{})=="1") {
         const auto roms=data.getChildFile("Silver-K/ROMs");
         require(!data.getChildFile("settings.json").exists() && roms.createDirectory().wasOk(),"Use a fresh startup profile");
@@ -2499,7 +2853,8 @@ int run(char** argv) {
     const auto workerOnly=juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_DSP_SWITCH_REVIEW_ONLY",{})=="1";
     const auto channelOnly=juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_K_CONTROL_CHANNEL_ONLY",{})=="1";
     const auto pointerOnly=juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_POINTER_CONTROLS_TEST",{})=="1";
-    if(!drumOnly && !performanceOnly && !lfoOnly && !highlightOnly && !workerOnly && !channelOnly && !pointerOnly)checkSkinSwitch();
+    const auto polishOnly=juce::SystemStats::getEnvironmentVariable("SILVER_NATIVE_EDITOR_POLISH",{})=="1";
+    if(!drumOnly && !performanceOnly && !lfoOnly && !highlightOnly && !workerOnly && !channelOnly && !pointerOnly && !polishOnly)checkSkinSwitch();
     Processor processor;
     processor.prepareToPlay(48000,256);
     processor.setNonRealtime(true);
@@ -2520,6 +2875,12 @@ int run(char** argv) {
     String error;
     require(processor.setFlashRom(flash,error),error);
     require(processor.setWaveRom(wave,error),error);
+    if (polishOnly) {
+        window.toFront(true);
+        checkEditorPolish(ui,processor,browser,output,k,ks);
+        window.clearContentComponent();
+        return 0;
+    }
     if (pointerOnly) {
         bool passed=true;
         for (const auto& firmware : {k,ks}) {

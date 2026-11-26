@@ -71,17 +71,17 @@ void closeGlyph(juce::Graphics& g,juce::Rectangle<float> bounds,Colour colour) {
 
 void buttonLabel(juce::Graphics& g,std::unique_ptr<Caption>& glow,const String& label,
                  const juce::Font& font,juce::Rectangle<float> bounds,juce::Justification alignment,
-                 ButtonHighlight highlight,float opacity) {
+                 ButtonHighlight highlight,float opacity,bool smooth) {
     const auto colour=buttonTextColour(highlight);
     if (highlight==ButtonHighlight::pressed) {
         if (!glow || glow->bounds!=bounds)
-            glow=std::make_unique<Caption>(font,bounds,bounds,colour,pressedButtonTextShadow,1.f,alignment);
+            glow=std::make_unique<Caption>(font,bounds,bounds,colour,pressedButtonTextShadow,1.f,alignment,smooth);
         glow->set(label);
         glow->draw(g,0,opacity);
     } else {
         g.setColour(colour.withMultipliedAlpha(opacity));
         g.setFont(font);
-        g.drawText(label,bounds,alignment);
+        controlText(g,label,bounds,alignment,smooth);
     }
 }
 }
@@ -127,7 +127,7 @@ public:
         }
         if(style_==Style::Sequence) {
             buttonLabel(g,labelGlow_,label_,skin_.font(label_.length()>10?13.f:15.f,600),
-                        bounds,juce::Justification::centred,highlight,opacity);
+                        bounds,juce::Justification::centred,highlight,opacity,skin_.fontSmoothing());
             if(playing_) {
                 g.setColour(displayInk);
                 g.fillRect(bounds.reduced(5,3).withHeight(2));
@@ -143,11 +143,13 @@ public:
         if(note_>=0) {
             const auto noteBounds=textBounds.removeFromRight(31);
             noteCaption_.set(skin_.choiceFont,String(note_),noteBounds.getWidth());
-            noteCaption_.draw(g,noteBounds,juce::Justification::centredRight,choiceInk,opacity,choiceGlow(state));
+            noteCaption_.draw(g,noteBounds,juce::Justification::centredRight,choiceInk,opacity,
+                              ChoiceGlow::normal,skin_.fontSmoothing());
             textBounds.removeFromRight(6);
         }
         menuCaption_.set(skin_.choiceFont,label_,textBounds.getWidth());
-        menuCaption_.draw(g,textBounds,juce::Justification::centredLeft,choiceInk,opacity,choiceGlow(state));
+        menuCaption_.draw(g,textBounds,juce::Justification::centredLeft,choiceInk,opacity,
+                          ChoiceGlow::normal,skin_.fontSmoothing());
     }
 
 private:
@@ -204,7 +206,7 @@ public:
             skin_.sprite(g,skin_.lamp(15,active),lens.getPosition().translated(0,-1.5f));
         g.setColour(ink.withMultipliedAlpha(isEnabled()?1.f:.45f));
         g.setFont(skin_.font(15,500));
-        g.drawText(getName(),bounds.withTrimmedLeft(46.f),juce::Justification::centredLeft);
+        controlText(g,getName(),bounds.withTrimmedLeft(46.f),juce::Justification::centredLeft,skin_.fontSmoothing());
     }
 
 private:
@@ -453,12 +455,13 @@ void DrumSequencer::paint(juce::Graphics& g) {
     g.drawHorizontalLine(header.getBottom(),float(frame.getX()+2),float(frame.getRight()-2));
     g.drawHorizontalLine(footer.getY(),float(frame.getX()+2),float(frame.getRight()-2));
     g.setColour(ink);g.setFont(skin_.font(23,600));
-    g.drawText(Name,Rect{69,162,211,37},juce::Justification::centredLeft);
+    const auto smooth=skin_.fontSmoothing();
+    controlText(g,Name,Rect{69,162,211,37}.toFloat(),juce::Justification::centredLeft,smooth);
     g.setColour(secondary);g.setFont(skin_.font(15));
-    g.drawText(info_.slot?"Part "+String(info_.slot)+"  /  Drum Map":"Drum Map",
-               Rect{287,162,280,37},juce::Justification::centredLeft);
-    g.drawText("Switch timing",Rect{1085,162,99,36},juce::Justification::centredLeft);
-    g.drawText("Drum sound   /   MIDI note",Rect{78,229,226,33},juce::Justification::centredLeft);
+    controlText(g,info_.slot?"Part "+String(info_.slot)+"  /  Drum Map":"Drum Map",
+                Rect{287,162,280,37}.toFloat(),juce::Justification::centredLeft,smooth);
+    controlText(g,"Switch timing",Rect{1085,162,99,36}.toFloat(),juce::Justification::centredLeft,smooth);
+    controlText(g,"Drum sound   /   MIDI note",Rect{78,229,226,33}.toFloat(),juce::Justification::centredLeft,smooth);
     for(size_t step=0;step<Edit::Steps;++step) {
         const auto r=padBounds(0,step).withY(232).withHeight(28);
         if(!g.clipRegionIntersects(r))continue;
@@ -469,17 +472,17 @@ void DrumSequencer::paint(juce::Graphics& g) {
         }
         g.setColour(step>=pattern().steps?Colour(0xff7d8d9f):selected?displayInk:step%4==0?ink:secondary);
         g.setFont(skin_.font(15,step%4==0?600:400));
-        g.drawText(String(int(step+1)),r,juce::Justification::centred);
+        controlText(g,String(int(step+1)),r.toFloat(),juce::Justification::centred,smooth);
     }
     g.setColour(secondary);g.setFont(skin_.font(15));
-    g.drawText("Sequence",Rect{69,723,111,34},juce::Justification::centredLeft);
-    g.drawText("Low note",Rect{69,776,78,36},juce::Justification::centredLeft);
-    g.drawText("High note",Rect{278,776,78,36},juce::Justification::centredLeft);
-    g.drawText("Steps",Rect{486,776,47,36},juce::Justification::centredLeft);
+    controlText(g,"Sequence",Rect{69,723,111,34}.toFloat(),juce::Justification::centredLeft,smooth);
+    controlText(g,"Low note",Rect{69,776,78,36}.toFloat(),juce::Justification::centredLeft,smooth);
+    controlText(g,"High note",Rect{278,776,78,36}.toFloat(),juce::Justification::centredLeft,smooth);
+    controlText(g,"Steps",Rect{486,776,47,36}.toFloat(),juce::Justification::centredLeft,smooth);
     const auto summary=selected_>=0?soundName(pattern().notes[size_t(selected_)/Edit::Steps])+
         "   /   Step "+String(selected_%Edit::Steps+1):String("Click a step to edit");
     const auto status=error_.isNotEmpty()?error_:info_.bank?summary:String("Load a Drum Map for this part");
-    g.drawFittedText(status,Rect{630,776,334,36},juce::Justification::centredLeft,1);
+    fittedControlText(g,status,Rect{630,776,334,36},juce::Justification::centredLeft,smooth);
     buttonFace(g,stepValueReadout.toFloat(),true,false);
     g.setColour(displayInk);g.setFont(skin_.font(16,600));
     String value="-";
@@ -489,7 +492,7 @@ void DrumSequencer::paint(juce::Graphics& g) {
         if(kind==Edit::Kind::Probability)value+="%";
         if(kind==Edit::Kind::Ratchet)value=String::fromUTF8("×")+value;
     }
-    g.drawText(value,stepValueReadout,juce::Justification::centred);
+    controlText(g,value,stepValueReadout.toFloat(),juce::Justification::centred,smooth);
 }
 
 bool DrumSequencer::hitTest(int,int y) { return y>=110; }

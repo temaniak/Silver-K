@@ -1,6 +1,7 @@
 #include "silverSoulTrainJuce.h"
 #include "silverSoulTrainResources.h"
 #include "soultrain/DrumSequencer.h"
+#include "soultrain/OutputGainPanel.h"
 #include "soultrain/SkinArt.h"
 
 #include "silverPatch.h"
@@ -43,8 +44,110 @@ void styleTagInput(juce::TextEditor& input) {
     input.setColour(juce::CaretComponent::caretColourId,ink);
 }
 
+class LcdCaret final : public juce::CaretComponent {
+public:
+    explicit LcdCaret(juce::TextEditor& field) : juce::CaretComponent(&field),editor(field) {
+        setComponentID("soultrain-lcd-caret");
+    }
+
+    void setCaretPosition(const juce::Rectangle<int>& characterArea) override {
+        juce::CaretComponent::setCaretPosition(characterArea);
+        const auto index=editor.getCaretPosition();
+        const auto advance=index<editor.getTotalNumChars()?
+            editor.getCaretRectangleForCharIndex(index+1).getX()-editor.getCaretRectangleForCharIndex(index).getX():
+            juce::roundToInt(editor.getFont().getStringWidthFloat("0"));
+        setBounds(characterArea.withWidth(std::max(1,advance)));
+    }
+
+    void paint(juce::Graphics& g) override {
+        const auto cell=getLocalBounds();
+        g.setColour(editor.findColour(caretColourId).withAlpha(1.f));
+        g.fillRect(cell);
+        const auto index=editor.getCaretPosition();
+        if (index<editor.getTotalNumChars() && g.reduceClipRegion(cell)) {
+            g.setColour(juce::Colour(0xff182e63));
+            g.setFont(editor.getFont());
+            g.drawText(editor.getTextInRange({index,index+1}),cell,juce::Justification::centredLeft,false);
+        }
+    }
+
+private:
+    juce::TextEditor& editor;
+};
+
+class LcdEntryLook final : public juce::LookAndFeel_V4 {
+public:
+    juce::CaretComponent* createCaretComponent(juce::Component* owner) override {
+        return new LcdCaret(*static_cast<juce::TextEditor*>(owner));
+    }
+};
+
+class SharpTextField final : public juce::CachedComponentImage {
+public:
+    explicit SharpTextField(juce::TextEditor& field) : editor(field) {}
+
+    void paint(juce::Graphics& g) override {
+        const auto scale=juce::jlimit(.5f,4.f,g.getInternalContext().getPhysicalPixelScaleFactor());
+        const auto size=(editor.getLocalBounds().toFloat()*scale).getSmallestIntegerContainer();
+        if (size.isEmpty()) return;
+        if (!image.isValid() || image.getBounds()!=size || pixelScale!=scale) {
+            image=juce::Image(juce::Image::ARGB,size.getWidth(),size.getHeight(),true);
+            pixelScale=scale;
+            {
+                juce::Graphics raster(image);
+                raster.addTransform(juce::AffineTransform::scale(scale));
+                editor.paintEntireComponent(raster,true);
+            }
+            sharpen();
+        }
+        juce::Graphics::ScopedSaveState save(g);
+        g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
+        g.drawImage(image,editor.getLocalBounds().toFloat());
+    }
+
+    bool invalidateAll() override { image={};return true; }
+    bool invalidate(const juce::Rectangle<int>&) override { return invalidateAll(); }
+    void releaseResources() override { image={}; }
+
+private:
+    void sharpen() {
+        const auto range=editor.getHighlightedRegion();
+        const auto selection=range.isEmpty()?juce::RectangleList<int>{}:editor.getTextBounds(range);
+        const auto highlight=editor.findColour(juce::TextEditor::highlightColourId);
+        auto normalInk=editor.findColour(juce::TextEditor::textColourId);
+        if (editor.getText().isEmpty()) normalInk=normalInk.withAlpha(.65f);
+        const auto selectedInk=editor.findColour(juce::TextEditor::highlightedTextColourId);
+        const auto distance=[](juce::Colour a,juce::Colour b){
+            return std::max({std::abs(int(a.getRed())-b.getRed()),std::abs(int(a.getGreen())-b.getGreen()),
+                             std::abs(int(a.getBlue())-b.getBlue())});
+        };
+        const juce::Image::BitmapData data(image,juce::Image::BitmapData::readWrite);
+        for (int y=0;y<data.height;++y) {
+            for (int x=0;x<data.width;++x) {
+                const auto pixel=data.getPixelColour(x,y);
+                if (pixel.isTransparent()) continue;
+                const auto selected=selection.containsPoint({int(float(x)/pixelScale),int(float(y)/pixelScale)});
+                const auto background=selected?highlight:juce::Colours::transparentBlack;
+                const auto ink=selected?selectedInk:normalInk;
+                if (pixel==background) continue;
+                // Preserve the opaque LCD caret and the reversed digit within it.
+                if (pixel.isOpaque() && !background.isOpaque()) continue;
+                const bool keepInk=background.isOpaque()?
+                    2*distance(pixel,background)>=distance(ink,background):
+                    pixel.getAlpha()*2>=background.getAlpha()+ink.getAlpha();
+                data.setPixelColour(x,y,keepInk?background.overlaidWith(ink):background);
+            }
+        }
+    }
+
+    juce::TextEditor& editor;
+    juce::Image image;
+    float pixelScale=0.f;
+};
+
 #if JUCE_WINDOWS
 constexpr auto rendererCaption="Graphics renderer";
+constexpr auto fontSmoothingCaption="Font smoothing";
 
 struct SkinPageState {
     String layout;
@@ -140,7 +243,7 @@ public:
             }
         }
         g.setOpacity(owner.getAlpha());
-        g.drawImage(visible.image,owner.getLocalBounds().toFloat());
+        drawFrame(g,visible.image);
 
         if (!covers(current.image,largerSize) && !largerReady && owner.isShowing() && !isTimerRunning())
             startTimer(40);
@@ -196,6 +299,27 @@ private:
         };
         const auto view=pixels(scale*stretch,scale/stretch);
         return {view,view.getUnion(pixels(dpi*1.5f,dpi*1.5f))};
+    }
+
+    void drawFrame(juce::Graphics& g,const juce::Image& image) const {
+        const auto bounds=owner.getLocalBounds();
+        const auto clip=g.getClipBounds().getIntersection(bounds);
+        if (clip.isEmpty()) return;
+
+        if (clip!=bounds && juce::OpenGLContext::getCurrentContext()!=nullptr) {
+            // JUCE reloads the entire source texture after a CPU raster write.
+            // Upload a view of the clipped pixels, with room for GL's linear filter.
+            const auto toRaster=juce::AffineTransform::scale(float(image.getWidth())/bounds.getWidth(),
+                                                             float(image.getHeight())/bounds.getHeight());
+            const auto crop=clip.toFloat().transformedBy(toRaster).getSmallestIntegerContainer()
+                                .expanded(1).getIntersection(image.getBounds());
+            if (crop!=image.getBounds()) {
+                g.drawImageTransformed(image.getClippedImage(crop),
+                    juce::AffineTransform::translation(crop.getPosition().toFloat()).followedBy(toRaster.inverted()));
+                return;
+            }
+        }
+        g.drawImage(image,bounds.toFloat());
     }
 
     static bool covers(const juce::Image& image,juce::Rectangle<int> area) {
@@ -302,8 +426,10 @@ private:
 };
 #endif
 
+const auto presetPathsCaption=String::fromUTF8("Paths…");
+
 bool browserActionCaption(const String& name) {
-    return name==exportSysExCaption || name=="Save tags" || name=="Remove source";
+    return name==exportSysExCaption || name=="Save tags" || name=="Remove source" || name==presetPathsCaption;
 }
 
 juce::File resources() {
@@ -370,6 +496,7 @@ struct Widget {
     bool partTab() const { return name.length()==1 && name.containsOnly("1234"); }
     bool sortHeader() const { return name.startsWith("Sort by "); }
     bool gear() const { return visualType=="gear"; }
+    bool historyButton() const { return name=="Undo" || name=="Redo"; }
     bool standardButton() const {
         return (role=="button" || role=="tab" || role=="summary") &&
                !led() && !gear() && !sortHeader() && !css.contains("a-part-heading") &&
@@ -429,10 +556,21 @@ public:
     bool menuOpen() const { return bool(getProperties()[soultrain::choiceMenuOpenProperty]); }
     bool showsPress() const { return isDown() && !clickFinished; }
     bool showsRollover() const {
-        return isEnabled() && ((isOver() && !clickFinished) || keyboardFocus || menuOpen());
+        return isEnabled() && ((clickFinished?isMouseOver():isOver()) || keyboardFocus || menuOpen());
     }
     soultrain::ChoiceState choiceState() const {
         return soultrain::choiceState(isEnabled(),menuOpen() || showsPress(),showsRollover());
+    }
+    void addIndicator(std::unique_ptr<HitButton> control) {
+        indicator=std::move(control);
+        addAndMakeVisible(*indicator);
+    }
+    bool indicatorHovered() const { return indicator && indicator->showsRollover(); }
+    void refreshPointerState() {
+        if (!isShowing() || isMouseButtonDown()) return;
+        const auto pointer=juce::Desktop::getInstance().getMainMouseSource().getScreenPosition();
+        const auto inside=reallyContains(getLocalPoint(nullptr,pointer).roundToInt(),true);
+        setState(isEnabled() && inside?buttonOver:buttonNormal);
     }
     void finishPressPreview() {
         // JUCE can flash a fast or keyboard click for 100 ms after committing it.
@@ -442,7 +580,10 @@ public:
     }
 
     void paintButton(juce::Graphics& g,bool hover,bool down) override {
-        if (clickFinished) hover=down=false;
+        if (clickFinished) {
+            hover=isMouseOver();
+            down=false;
+        }
         if (!isEnabled() || (!hover && !down && !keyboardFocus && !menuOpen())) return;
         if (rollover==Rollover::Fill) {
             if (down || hover) g.fillAll(juce::Colour(down?0x33385b7f:0x17385b7f));
@@ -484,6 +625,7 @@ private:
 
     const Rollover rollover;
     bool keyboardFocus=false,clickFinished=false;
+    std::unique_ptr<HitButton> indicator;
 };
 
 bool hasAuthoredRollover(const Widget& w) {
@@ -512,12 +654,12 @@ public:
     ~HitSlider() override { setLookAndFeel(nullptr); }
 
     bool hitTest(int x,int y) override {
-        return (hitBounds.contains(x,y) || thumbHitBounds().contains(juce::Point<float>{float(x),float(y)})) &&
+        return (hitBounds.contains(x,y) || isThumbHit({float(x),float(y)})) &&
                Slider::hitTest(x,y);
     }
 
     void mouseDown(const juce::MouseEvent& event) override {
-        setSliderSnapsToMousePosition(!thumbHitBounds().contains(event.position));
+        setSliderSnapsToMousePosition(!isThumbHit(event.position));
         Slider::mouseDown(event);
     }
 
@@ -527,7 +669,29 @@ public:
     }
 
     float thumbPosition() const {
-        return getPositionOfValue(getValue())+float(isVertical()?getY():getX());
+        return shownThumb+float(isVertical()?getY():getX());
+    }
+
+    void initialiseThumb() {
+        shownThumb=targetThumb=getPositionOfValue(getValue());
+    }
+
+    bool moveThumb() {
+        const auto next=getPositionOfValue(getValue());
+        if (next==targetThumb) return false;
+        targetThumb=next;
+        startThumb=shownThumb;
+        startedAt=juce::Time::getMillisecondCounterHiRes();
+        duration=isMouseButtonDown()?32.:86.;
+        return true;
+    }
+
+    bool advanceThumb(double now) {
+        if (shownThumb==targetThumb) return false;
+        const auto phase=float(juce::jlimit(0.,1.,(now-startedAt)/duration));
+        const auto remaining=1.f-phase;
+        shownThumb=targetThumb+(startThumb-targetThumb)*remaining*remaining;
+        return shownThumb!=targetThumb;
     }
 
     bool keyPressed(const juce::KeyPress& key) override {
@@ -550,14 +714,20 @@ public:
     }
 
 private:
-    Rect thumbHitBounds() const {
-        const auto position=getPositionOfValue(getValue());
+    Rect thumbHitBounds(float position) const {
         return isVertical()?thumbHitAtRailStart.translated(0.f,position-float(rail.getY()))
                            :thumbHitAtRailStart.translated(position-float(rail.getX()),0.f);
     }
 
+    bool isThumbHit(juce::Point<float> position) const {
+        return thumbHitBounds(shownThumb).contains(position) ||
+               thumbHitBounds(targetThumb).contains(position);
+    }
+
     const juce::Rectangle<int> hitBounds,rail;
     const Rect thumbHitAtRailStart;
+    float shownThumb=0.f,targetThumb=0.f,startThumb=0.f;
+    double startedAt=0.,duration=1.;
 };
 
 // The picker is a child of the editor. AU hosts never have to open a native
@@ -565,9 +735,9 @@ private:
 class ChoicePicker final : public juce::Component, private juce::ListBoxModel {
 public:
     ChoicePicker(Rect anchor, juce::StringArray entries, int current, bool scroll,
-                 const juce::Font& face, std::function<void(int)> callback)
+                 const juce::Font& face,bool smooth,std::function<void(int)> callback)
         : labels(std::move(entries)), chosen(current), useList(scroll),
-          font(face), captions(size_t(labels.size())), finish(std::move(callback)) {
+          font(face), smoothText(smooth), captions(size_t(labels.size())), finish(std::move(callback)) {
         const auto availableAbove=anchor.getY()-12;
         const auto availableBelow=float(height)-anchor.getBottom()-12;
         const auto fitting=juce::jlimit(1,16,int(std::floor((std::max(availableAbove,availableBelow)-12)/22)));
@@ -709,6 +879,7 @@ private:
     int chosen;
     bool useList;
     juce::Font font;
+    bool smoothText;
     std::vector<soultrain::ChoiceCaption> captions;
     std::function<void(int)> finish;
     std::function<void(int,bool)> change;
@@ -749,8 +920,9 @@ private:
             g.setColour(juce::Colour(0x25c5dbf6));
             g.fillRect(0,0,w,h);
         }
-        const auto ink=index==chosen?soultrain::choiceInk:juce::Colour(selected?0xffeff8ff:0xffd6e6f6);
-        if (change?checks[size_t(index)]:index==chosen) {
+        const bool checked=change?checks[size_t(index)]:index==chosen;
+        const auto ink=checked?soultrain::choiceInk:juce::Colour(selected?0xffeff8ff:0xffd6e6f6);
+        if (checked) {
             const auto mid=h*.5f;
             juce::Path check;
             check.startNewSubPath(5.f,mid);
@@ -763,7 +935,7 @@ private:
         auto& caption=captions[size_t(index)];
         caption.set(font,labels[index],box.getWidth());
         caption.draw(g,box,juce::Justification::centredLeft,ink,1.f,
-                     index==chosen?soultrain::ChoiceGlow::normal:soultrain::ChoiceGlow::none);
+                     checked?soultrain::ChoiceGlow::normal:soultrain::ChoiceGlow::none,smoothText);
     }
 };
 
@@ -789,6 +961,143 @@ public:
 
 private:
     std::function<void()> dismiss;
+};
+
+class PresetPathsPanel final : public juce::Component, private juce::ListBoxModel {
+public:
+    using Action=std::function<void(const String&,const String&,bool)>;
+
+    PresetPathsPanel(const soultrain::SkinArt& art,Action apply,std::function<void()> close)
+        : skin(art),action(std::move(apply)),dismiss(std::move(close)) {
+        setComponentID("soulTrainPresetPaths");
+        setWantsKeyboardFocus(true);
+        list.setComponentID("soulTrainPresetPathsList");
+        list.setTitle("Preset paths");
+        list.setRowHeight(34);
+        list.setColour(juce::ListBox::backgroundColourId,juce::Colour(0xff263442));
+        addAndMakeVisible(list);
+        const std::array<String,4> labels{String::fromUTF8("Add files or folders…"),"Disable","Remove","Done"};
+        for (size_t i=0;i<actions.size();++i) {
+            auto button=std::make_unique<HitButton>(labels[i],HitButton::Rollover::None);
+            button->setComponentID("preset-path-action-"+String(int(i)));
+            button->onStateChange=[this,control=button.get()]{repaint(control->getBounds());};
+            addAndMakeVisible(*button);
+            actions[i]=std::move(button);
+        }
+        actions[0]->onClick=[this]{action("addPresetPaths",{},true);};
+        actions[1]->onClick=[this]{actOnSelection("presetPathActive");};
+        actions[2]->onClick=[this]{actOnSelection("removePresetPath");};
+        actions[3]->onClick=[this]{dismiss();};
+        selectedRowsChanged(-1);
+    }
+
+    ~PresetPathsPanel() override { list.setModel(nullptr); }
+
+    void showPaths(const juce::var& available) {
+        if (available==paths) return;
+        const auto selected=list.getSelectedRow();
+        const auto path=pathAt(selected);
+        paths=available;
+        list.updateContent();
+        int row=-1;
+        for (int i=0;i<getNumRows();++i)
+            if (pathAt(i)==path) {row=i;break;}
+        if (row<0 && getNumRows()>0) row=juce::jlimit(0,getNumRows()-1,selected);
+        if (row>=0) list.selectRow(row);
+        else list.deselectAllRows();
+        selectedRowsChanged(row);
+        list.repaint();
+        repaint();
+    }
+
+    void resized() override {
+        list.setBounds(16,49,getWidth()-32,getHeight()-107);
+        const auto y=getHeight()-47;
+        actions[0]->setBounds(16,y,176,34);
+        actions[1]->setBounds(200,y,96,34);
+        actions[2]->setBounds(304,y,96,34);
+        actions[3]->setBounds(getWidth()-104,y,88,34);
+    }
+
+    void paint(juce::Graphics& g) override {
+        const auto bounds=getLocalBounds().toFloat();
+        g.setGradientFill({juce::Colour(0xff303e4e),bounds.getTopLeft(),
+                           juce::Colour(0xff1f2c3a),bounds.getBottomRight(),false});
+        g.fillRect(bounds);
+        soultrain::paintChoiceFrame(g,bounds,soultrain::ChoiceState::open);
+        g.setColour(juce::Colour(0xffd6e6f6));
+        g.setFont(skin.font(17.f,600));
+        soultrain::controlText(g,"Preset paths",{16.f,8.f,bounds.getWidth()-32.f,32.f},
+                              juce::Justification::centredLeft,skin.fontSmoothing());
+        for (const auto& button:actions) {
+            const auto state=soultrain::buttonHighlightFor(false,button->showsRollover(),button->showsPress());
+            soultrain::paintStandardButton(g,button->getBounds(),state);
+            g.setFont(skin.font(13.f,500));
+            g.setColour(soultrain::buttonTextColour(state).withMultipliedAlpha(button->isEnabled()?1.f:.45f));
+            soultrain::controlText(g,button->getButtonText(),button->getBounds().toFloat(),
+                                  juce::Justification::centred,skin.fontSmoothing());
+        }
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (key.getKeyCode()!=juce::KeyPress::escapeKey) return false;
+        dismiss();
+        return true;
+    }
+
+private:
+    int getNumRows() override { return paths.size(); }
+    juce::var itemAt(int row) const {
+        if (const auto* items=paths.getArray(); items && juce::isPositiveAndBelow(row,items->size()))
+            return (*items)[row];
+        return {};
+    }
+    String pathAt(int row) const { return itemAt(row)["path"].toString(); }
+    bool activeAt(int row) const { return bool(itemAt(row)["active"]); }
+    String getNameForRow(int row) override { return pathAt(row); }
+    String getTooltipForRow(int row) override { return pathAt(row); }
+
+    void selectedRowsChanged(int row) override {
+        if (!actions[1] || !actions[2]) return;
+        const auto hasSelection=row>=0 && row<getNumRows();
+        actions[1]->setButtonText(hasSelection && activeAt(row)?"Disable":"Enable");
+        actions[1]->setEnabled(hasSelection);
+        actions[2]->setEnabled(hasSelection && bool(itemAt(row).getProperty("removable",true)));
+    }
+
+    void actOnSelection(const String& command) {
+        const auto row=list.getSelectedRow();
+        if (row>=0 && row<getNumRows()) action(command,pathAt(row),!activeAt(row));
+    }
+
+    void paintListBoxItem(int row,juce::Graphics& g,int w,int h,bool selected) override {
+        if (!juce::isPositiveAndBelow(row,getNumRows())) return;
+        if (selected) g.fillAll(juce::Colour(0x35c5dbf6));
+        g.setColour(juce::Colour(0x536e8298));
+        g.fillRect(0,h-1,w,1);
+        const auto ink=activeAt(row)?soultrain::choiceInk:juce::Colour(0xffa4b1c0);
+        g.setColour(ink);
+        const auto mark=juce::Rectangle<float>{10.f,(float(h)-12.f)/2.f,12.f,12.f};
+        g.drawRect(mark,1.f);
+        if (activeAt(row)) {
+            juce::Path tick;
+            const auto x=mark.getX(),y=mark.getCentreY();
+            tick.startNewSubPath(x+2.5f,y);
+            tick.lineTo(x+5.f,y+2.5f);
+            tick.lineTo(x+9.5f,y-2.5f);
+            g.strokePath(tick,juce::PathStrokeType(1.4f));
+        }
+        g.setFont(skin.font(13.f,500));
+        soultrain::controlText(g,pathAt(row),{32.f,0.f,float(w-43),float(h)},
+                              juce::Justification::centredLeft,skin.fontSmoothing(),true);
+    }
+
+    const soultrain::SkinArt& skin;
+    Action action;
+    std::function<void()> dismiss;
+    juce::var paths;
+    std::array<std::unique_ptr<HitButton>,4> actions;
+    juce::ListBox list{"Preset paths",this};
 };
 
 class ColumnGrip final : public juce::Component {
@@ -835,6 +1144,9 @@ public:
         catalog=read("catalog.json");
         if (!catalog.isObject() || !assets.getChildFile("KS-main-0.png").existsAsFile())
             throw std::runtime_error("SoulTrain JUCE art resources missing");
+#if JUCE_WINDOWS
+        skin.setFontSmoothing(processor.prefersFontSmoothing());
+#endif
         semibold=skin.font(13.f,600).getTypefacePtr();
         list.setComponentID("soulTrainPresetList");
         list.setColour(juce::ListBox::backgroundColourId,juce::Colours::transparentBlack);
@@ -850,6 +1162,8 @@ public:
         pickerLayer.setBounds(getLocalBounds());
         pickerLayer.setAlwaysOnTop(true);
         addAndMakeVisible(pickerLayer);
+        outputGainPanel.setBounds(1012,180,414,321);
+        addChildComponent(outputGainPanel);
         addMouseListener(this,true);
         rebuild();
         startTimer(EditorTimer,63);
@@ -858,6 +1172,7 @@ public:
     ~Canvas() override {
         stopTimer(EditorTimer);
         stopTimer(DrumEditorTimer);
+        stopTimer(FaderAnimationTimer);
         closeParameterEntry();
         closePicker();
         removeMouseListener(this);
@@ -882,6 +1197,7 @@ public:
         if (!opaqueBackdrop || !getLocalBounds().reduced(1).contains(g.getClipBounds()))
             g.fillAll(juce::Colour(0xff202630));
         drawImage(g,backdrop,imageOrigin,backdropScale);
+        paintFooterDividers(g);
         if (page=="Setup" && backdrop.isValid()) paintSetupDividers(g);
         drawImage(g,fxArt,fxOrigin,fxScale);
         for (const auto* panel:panels) drawImage(g,panel->art,panel->area.getPosition(),panel->scale);
@@ -891,7 +1207,7 @@ public:
         const auto shadowClip=g.getClipBounds();
         for (const auto& [widget,shadow]:buttonShadows)
             if (shadow.visibleIn(shadowClip) && widget->hitButton && widget->hitButton->isVisible())
-                shadow.paint(g,captionOpacity(widget->bounds));
+                shadow.paint(g,captionOpacity(widget->bounds)*(widget->historyButton()?.5f:1.f));
 
         const bool effectsPage=usesEffects();
         const bool listPage=page=="Browser" || page=="Perf";
@@ -904,6 +1220,9 @@ public:
         }
         const auto header=rectangle(regions["tableHeader"]["rect"]);
         const auto frame=rectangle(regions["tableFrame"]["rect"]);
+        g.setColour(juce::Colour(0x73101011));
+        for (const auto& segment:fmCaptionLinks)
+            if (!segment.isEmpty()) g.fillRect(segment);
         for (size_t index=0;index<fixedText.size();++index) {
             const auto& ink=fixedText[index];
             auto& caption=buttonCaptions[index];
@@ -922,7 +1241,8 @@ public:
         }
         if (g.clipRegionIntersects(lcdGlowBounds)) {
             drawRegion(g,"lcdModel",lcdText[0],true);
-            drawRegion(g,"lcdName",lcdText[1],true);
+            if (!parameterEntry || entryInPerformance)
+                drawRegion(g,"lcdName",lcdText[1],true);
         }
         drawFirmwareName(g);
         if (page=="Perf") paintPerformance(g);
@@ -953,7 +1273,7 @@ public:
     }
 
 private:
-    enum { EditorTimer=1, DrumEditorTimer };
+    enum { EditorTimer=1, DrumEditorTimer, FaderAnimationTimer };
     struct SliderBinding {
         const Widget* widget=nullptr;
         Rect caption;
@@ -967,6 +1287,7 @@ private:
     Callbacks host;
     const juce::File assets;
     soultrain::SkinArt skin;
+    soultrain::OutputGainPanel outputGainPanel{processor,skin};
     std::map<String,juce::var> layouts;
     std::map<String,juce::var> chorusLayouts;
     std::unique_ptr<soultrain::DrumSequencer> drumSequencer;
@@ -984,6 +1305,8 @@ private:
     };
     mutable std::array<ReadoutGlow,256> readoutGlows;
     std::vector<soultrain::Caption> fixedText;
+    std::array<Rect,2> fmCaptionLinks{};
+    int footerShift=0;
     std::list<std::pair<String,std::vector<soultrain::Caption>>> captionLayouts;
 #if JUCE_WINDOWS
     std::map<String,soultrain::Caption> authoredCaptions;
@@ -1042,6 +1365,8 @@ private:
     const Widget* draggedParameter=nullptr;
     const Widget* adjustedParameter=nullptr;
     const Widget* inspectedParameter=nullptr;
+    const Widget* editingParameter=nullptr;
+    bool entryInPerformance=false;
     double adjustmentExpires=0;
     juce::Image backdrop, fxArt;
     bool opaqueBackdrop=false;
@@ -1073,24 +1398,26 @@ private:
     std::vector<SliderBinding> sliders;
     std::vector<std::unique_ptr<juce::TextEditor>> fields;
     std::unique_ptr<juce::TextEditor> tagEditor;
+    LcdEntryLook lcdEntryLook;
     std::unique_ptr<juce::TextEditor> parameterEntry;
     std::map<String,juce::RangedAudioParameter*> parameters;
     bool parametersForK=false;
     BrowserList list{"SoulTrain presets",this};
     std::unique_ptr<ChoicePicker> picker;
+    std::unique_ptr<PresetPathsPanel> presetPathsPanel;
     unsigned pickerPart=0;
     uint64_t noteLearnToken=0;
-    PickerLayer pickerLayer{[this]{if(picker)picker->dismiss();}};
+    PickerLayer pickerLayer{[this]{if(picker)picker->dismiss();else if(presetPathsPanel)closePicker();}};
     juce::Component::SafePointer<juce::Component> pickerTrigger;
     juce::Component::SafePointer<soultrain::WaveIndicator> wavePicker;
 
 #if JUCE_WINDOWS
     std::optional<SkinPageState> frameState() const {
-        if (processor.isFirmwareLoading() || picker || parameterEntry || drumSequencer) return {};
+        if (processor.isFirmwareLoading() || picker || presetPathsPanel || parameterEntry || drumSequencer) return {};
 
         SkinPageState state;
         state.layout=scene();
-        state.values={int(lastReady),int(lastPart),int(lastPerformance),int(lastMask),
+        state.values={int(skin.fontSmoothing()),int(lastReady),int(lastPart),int(lastPerformance),int(lastMask),
                       int(sections.arp),int(sections.voices),filterMode,mixerMode,int(seqSelected()),int(drumVoice.bank!=0)};
         state.values.insert(state.values.end(),pwm.begin(),pwm.end());
         state.values.insert(state.values.end(),pitch.begin(),pitch.end());
@@ -1112,9 +1439,12 @@ private:
 
         if (page=="Perf")
             for (const auto& name:lastPartNames) state.labels.add(name);
-        else if (page=="Setup")
+        else if (page=="Setup") {
             state.labels.addArray(setupValues());
-        else if (page=="Browser") {
+            const auto gain=outputGainPanel.displayedSettings();
+            state.values.insert(state.values.end(),{gain.effectiveDb(true),gain.effectiveDb(false),
+                                                    int(gain.match),int(gain.balance)});
+        } else if (page=="Browser") {
             // The browser publishes immutable snapshots. The viewport and text
             // editors can still change independently of a snapshot.
             state.browser=browser;
@@ -1151,6 +1481,8 @@ private:
             if (wave.control->hasKeyboardFocus(true) || wave.control->isMouseOverOrDragging())
                 addChild(*wave.control);
         if (parameterEntry) addChild(*parameterEntry);
+        if (outputGainPanel.isVisible() && (outputGainPanel.isMouseOver(true) || outputGainPanel.hasKeyboardFocus(true)))
+            addChild(outputGainPanel);
         if (page=="Browser") {
             addChild(list);
             for (const auto& field:fields) addChild(*field);
@@ -1239,7 +1571,7 @@ private:
               juce::Justification align=juce::Justification::centred,bool lcd=false) const {
         g.setColour(colour);
         g.setFont(font(size,lcd));
-        g.drawFittedText(value,area.getSmallestIntegerContainer(),align,1,.85f);
+        soultrain::fittedControlText(g,value,area.getSmallestIntegerContainer(),align,skin.fontSmoothing(),1,.85f);
     }
 
     unsigned partFor(const Widget& widget) const { return widget.part?widget.part:processor.currentPart()+1; }
@@ -1306,7 +1638,8 @@ private:
         return int(spec(w)["default"]);
     }
     const Widget* parameterReadout() {
-        if (picker) return nullptr;
+        if (picker || presetPathsPanel) return nullptr;
+        if (editingParameter && available(*editingParameter)) return editingParameter;
         if (draggedParameter && available(*draggedParameter)) return draggedParameter;
         if (isMouseOver(true)) {
             const auto position=getMouseXYRelative().toFloat();
@@ -1359,7 +1692,7 @@ private:
             if(lcdText!=next){lcdText=next;repaint(lcdGlowBounds);}
             return;
         }
-        const bool showDrum=editingDrumVoice && drumVoice.note>=0 && !draggedParameter &&
+        const bool showDrum=editingDrumVoice && drumVoice.note>=0 && !draggedParameter && !editingParameter &&
             (!adjustedParameter || juce::Time::getMillisecondCounterHiRes()>=adjustmentExpires);
         const auto* inspected=showDrum?nullptr:parameterReadout();
         inspectedParameter=inspected;
@@ -1399,6 +1732,7 @@ private:
 
     void setParameter(const Widget& w,int value) {
         if (auto* p=parameter(w)) {
+            processor.forgetEffectLevels(binding(w));
             p->beginChangeGesture();
             p->setValueNotifyingHost(p->convertTo0to1(float(value)));
             p->endChangeGesture();
@@ -1432,7 +1766,8 @@ private:
                     const String& shadow={},bool lcd=false,float opacity=1.f) const {
         auto& slot=textSlots[key];
         if (!slot.caption)
-            slot.caption=std::make_unique<soultrain::Caption>(skin.font(size,weight,lcd),rect,clip,colour,shadow,1.f,align);
+            slot.caption=std::make_unique<soultrain::Caption>(skin.font(size,weight,lcd),rect,clip,colour,shadow,1.f,align,
+                                                             skin.fontSmoothing());
         const auto now=juce::Time::getMillisecondCounterHiRes();
         if (slot.caption->current!=value) {
             std::optional<soultrain::CaptionGlow>* cachedGlow=nullptr;
@@ -1479,11 +1814,25 @@ private:
         cover(987,602);
         g.setColour(juce::Colour(0x397a8194));
         g.fillRect(515.5f,180.f,1.f,590.f);
+        g.fillRect(992.f,180.f,1.f,590.f);
 
         g.setColour(juce::Colour(0xf0171d26));
         g.fillRect(0,910,width,1);
         g.setColour(juce::Colour(0x666b7784));
         g.fillRect(0,911,width,1);
+    }
+
+    void paintFooterDividers(juce::Graphics& g) const {
+        if (!footerShift || !backdrop.isValid() || !g.clipRegionIntersects({110,917,223,19})) return;
+        const auto firmware=rectangle(regions["firmwareTrigger"]["rect"]);
+        constexpr int margin=3,span=7,y=918,h=17;
+        for (const auto divider:{firmware.getX(),firmware.getRight()}) {
+            const auto left=juce::roundToInt(divider)-margin;
+            g.drawImage(backdrop,left,y,span,h,(left+9)*backdropScale,y*backdropScale,
+                        span*backdropScale,h*backdropScale);
+            g.drawImage(backdrop,left+footerShift,y,span,h,left*backdropScale,y*backdropScale,
+                        span*backdropScale,h*backdropScale);
+        }
     }
 
     void paintSetup(juce::Graphics& g) const {
@@ -1516,7 +1865,8 @@ private:
         if (status.isEmpty()) return;
         g.setColour(body);
         g.setFont(font(13));
-        g.drawFittedText(status,Rect(setupDataX,687.f,cardWidth,72.f).getSmallestIntegerContainer(),juce::Justification::topLeft,3);
+        soultrain::fittedControlText(g,status,Rect(setupDataX,687.f,cardWidth,72.f).getSmallestIntegerContainer(),
+                                    juce::Justification::topLeft,skin.fontSmoothing(),3);
     }
 
     String setupStatus() const {
@@ -1537,7 +1887,7 @@ private:
     void drawFirmwareName(juce::Graphics& g) const {
         const auto region=regions["firmwareName"];
         if (!region.isObject()) return;
-        const auto rect=rectangle(region["rect"]);
+        const auto rect=rectangle(region["rect"]).translated(float(footerShift),0.f);
         const auto textBounds=rect.withWidth(650);
         if (!g.clipRegionIntersects(rect.getUnion(textBounds).getSmallestIntegerContainer())) return;
         String value=processor.firmwareReady()?"Loaded":"Not loaded";
@@ -1577,17 +1927,30 @@ private:
         return faderThumbBounds(w,centre).expanded(3.f);
     }
 
+    static const soultrain::ControlShadow& faderShadow(const Widget& w) {
+        // The grip sprite has a transparent edge. Match its rounded silhouette.
+        constexpr juce::Point<int> offset{3,3};
+        static const auto vertical=soultrain::ControlShadow::rounded({2.f,1.f,37.f,20.f},3.5f,5,offset,juce::Colour(0x6c000000));
+        static const auto horizontal=soultrain::ControlShadow::rounded({0,0,16,11},5.5f,4,offset,juce::Colour(0x72000000));
+        return w.thumbArt.isEmpty()?horizontal:vertical;
+    }
+
+    Rect faderThumbPaintBounds(const Widget& w,float centre) const {
+        const auto body=faderThumbBounds(w,centre);
+        auto bounds=body.getUnion(faderShadow(w).bounds+body.getPosition());
+        if (w.thumbArt.isNotEmpty())
+            bounds=bounds.getUnion(skin.spriteBounds(w.thumbArt,body.getPosition()));
+        return bounds;
+    }
+
     juce::Rectangle<int> faderBounds(const Widget& w) const {
         const auto rail=faderRail(w);
         const auto vertical=!w.thumb.isEmpty();
         const auto first=float(vertical?rail.getY():rail.getX());
         const auto last=float(vertical?rail.getBottom():rail.getRight());
-        auto area=w.bounds.getUnion(faderThumbHitBounds(w,first)).getUnion(faderThumbHitBounds(w,last));
-        if (!w.trackArt.isEmpty() && !w.thumbArt.isEmpty()) {
-            area=area.getUnion(skin.spriteBounds(w.trackArt,w.trackRect.getPosition()))
-                     .getUnion(skin.spriteBounds(w.thumbArt,faderThumbBounds(w,first).getPosition()))
-                     .getUnion(skin.spriteBounds(w.thumbArt,faderThumbBounds(w,last).getPosition()));
-        }
+        auto area=w.bounds.getUnion(faderThumbPaintBounds(w,first)).getUnion(faderThumbPaintBounds(w,last));
+        if (w.trackArt.isNotEmpty())
+            area=area.getUnion(skin.spriteBounds(w.trackArt,w.trackRect.getPosition()));
         return area.expanded(1.f).getSmallestIntegerContainer();
     }
 
@@ -1603,9 +1966,12 @@ private:
             if (w.thumb.isEmpty()) thumb=juce::jmap(fraction,rail.getX(),rail.getRight());
             else thumb=juce::jmap(fraction,rail.getBottom(),rail.getY());
         }
+        const auto body=faderThumbBounds(w,thumb);
+        const auto& shadow=faderShadow(w);
         if (!w.trackArt.isEmpty() && !w.thumbArt.isEmpty()) {
             skin.sprite(g,w.trackArt,w.trackRect.getPosition(),opacity);
-            skin.sprite(g,w.thumbArt,faderThumbBounds(w,thumb).getPosition(),opacity);
+            shadow.paint(g,opacity,body.getPosition());
+            skin.sprite(g,w.thumbArt,body.getPosition(),opacity);
         } else {
             const auto track=w.bounds.withSizeKeepingCentre(w.bounds.getWidth(),9.f);
             g.setColour(juce::Colour(0xffe0e0e2).withMultipliedAlpha(opacity));
@@ -1615,7 +1981,9 @@ private:
             g.fillRoundedRectangle(filled,4.5f);
             g.setColour(juce::Colours::white.withMultipliedAlpha(opacity));
             g.drawRoundedRectangle(track.reduced(.5f),4.f,1.f);
-            g.fillRoundedRectangle(faderThumbBounds(w,thumb),5.5f);
+            shadow.paint(g,opacity,body.getPosition());
+            g.setColour(juce::Colours::white.withMultipliedAlpha(opacity));
+            g.fillRoundedRectangle(body,5.5f);
         }
     }
 
@@ -1713,19 +2081,8 @@ private:
     }
 
     bool effectLit(const String& tab) const {
-        const auto isLit=[this](const String& id,bool bipolar) {
-            Widget target(juce::var{});
-            target.id=id;
-            const auto& range=spec(target);
-            return range.isObject() && raw(target)+(bipolar?int(range["offset"]):0)!=0;
-        };
-        if(tab=="Delay") return isLit("delay",false);
-        if(tab=="Reverb") return isLit("reverb",false);
-        if(tab=="Chorus") return isLit("chorus",false);
-        if(tab=="Dist") return isLit("distortion_level",true);
-        if(tab=="EQ") return isLit("eq_level",true)||isLit("eq_depth",true);
-        if(tab=="Panning") return isLit("pan_position",true)||isLit("pan_depth",true);
-        return isLit("vocoder_balance",true);
+        const auto found=std::find(effectNames.begin(),effectNames.end(),tab);
+        return found!=effectNames.end() && processor.effectEnabled(Processor::Effect(found-effectNames.begin()));
     }
 
     static juce::AffineTransform widgetArtTransform(const Widget& w) {
@@ -1781,7 +2138,13 @@ private:
         auto& styled=caption.states[size_t(highlight)];
         if (!styled) {
             const String shadow=highlight==soultrain::ButtonHighlight::pressed?soultrain::pressedButtonTextShadow:"";
-            styled=std::make_unique<soultrain::Caption>(authored.restyled(soultrain::buttonTextColour(highlight),shadow));
+            if (w.role=="tab" && !w.lampArt.isEmpty()) {
+                const auto label=w.bounds.withLeft(w.lampArt.getRight()+4.f).withTrimmedRight(3.f);
+                styled=std::make_unique<soultrain::Caption>(skin.font(13.f,500),label,w.bounds,
+                    soultrain::buttonTextColour(highlight),shadow,1.f,juce::Justification::centredLeft,skin.fontSmoothing());
+                styled->set(authored.current);
+            } else
+                styled=std::make_unique<soultrain::Caption>(authored.restyled(soultrain::buttonTextColour(highlight),shadow));
         }
         const auto opacity=captionOpacity(w.bounds)*(w.hitButton && !w.hitButton->isEnabled()?.45f:1.f);
         juce::Graphics::ScopedSaveState save(g);
@@ -1793,12 +2156,14 @@ private:
         const auto bounds=w.buttonBounds();
         if (!g.clipRegionIntersects(bounds)) return;
         const auto highlight=buttonHighlight(w);
-        soultrain::paintStandardButton(g,bounds,highlight,opacity);
+        soultrain::paintStandardButton(g,bounds,highlight,opacity*(w.historyButton()?.5f:1.f));
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(bounds.reduced(3));
-        if (w.role=="tab") {
+        if (w.historyButton()) {
+            skin.paintHistoryIcon(g,w.name=="Redo",bounds.toFloat(),opacity*.5f);
+        } else if (w.role=="tab") {
             const auto lit=effectLit(w.name);
-            if (!skin.paintIndicator(g,w.lampArt,lit,false,opacity))
+            if (!skin.paintIndicator(g,w.lampArt,lit,w.hitButton && w.hitButton->indicatorHovered(),opacity))
                 skin.sprite(g,skin.lamp(15,lit),w.lampArt.getPosition().translated(0.f,-1.5f),opacity);
         } else if (w.visualType=="preset") {
             const auto c=bounds.toFloat().getCentre();
@@ -1834,7 +2199,7 @@ private:
             drawRange(g,w,value,opacity);
             if(page=="Perf" && w.part) {
                 const auto box=faderReadout(w);
-                if (g.clipRegionIntersects(box.getSmallestIntegerContainer()))
+                if (editingParameter!=&w && g.clipRegionIntersects(box.getSmallestIntegerContainer()))
                     cachedText(g,"volume:"+String(w.part),String(value),box,box,juce::Colour(0xff101011),
                                12.f,400,juce::Justification::centredRight,{},false,opacity);
             }
@@ -1888,7 +2253,7 @@ private:
             auto& caption=choiceCaptions[instance(w)];
             caption.set(skin.choiceFont,menuValue(w),box.getWidth());
             caption.draw(g,box,juce::Justification::centred,soultrain::choiceInk,opacity,
-                         soultrain::choiceGlow(state));
+                         soultrain::ChoiceGlow::normal,skin.fontSmoothing());
             soultrain::paintChoiceFrame(g,w.buttonBounds().toFloat(),state,opacity);
         } else {
             paintWidgetArt(g,w,artwork,opacity);
@@ -1937,7 +2302,7 @@ private:
             auto choices=s["choices"];
             const auto min=int(s["min"]);
             const auto max=w.id=="arp_rhythm" && drumRhythm()?Processor::UserDrumRhythm:int(s["max"]);
-            for (int n=min;n<=max && n-min<256;++n) result.emplace_back(n,valueLabel(w,n));
+            for (int n=min;n<=max && n-min<256;++n) result.emplace_back(n,choiceLabel(w,n,false));
         } else if (w.name.containsIgnoreCase(" preset") && w.part) {
             if (const auto* rows=browser["rows"].getArray())
                 for (const auto& row:*rows) if (bool(row["program"]))
@@ -1957,6 +2322,8 @@ private:
 #if JUCE_WINDOWS
         } else if (w.name==rendererCaption) {
             result={{0,"Software"},{1,"OpenGL"}};
+        } else if (w.name==fontSmoothingCaption) {
+            result={{1,"On"},{0,"Off"}};
 #endif
         } else if (w.name=="Skin") {
             const auto menu=host.skinMenu?host.skinMenu():juce::var{};
@@ -1972,17 +2339,26 @@ private:
         return result;
     }
 
+    String choiceLabel(const Widget& w,int value,bool compact) const {
+        auto label=valueLabel(w,value);
+        if (w.id.endsWith("_sync")) return label.replace(" dotted","-d").replace(" triplet"," t");
+        if (w.id=="vocoder_sibilance_type" && compact && value==0) return "HP";
+        if (w.id=="noise_type") {
+            if (label.equalsIgnoreCase("High-pass")) return compact?"HP":label;
+            if (label.equalsIgnoreCase("Band-pass")) return compact?"BP":"Band-pass";
+        }
+        return label;
+    }
+
     String menuValue(const Widget& w) const {
         if (w.id.isNotEmpty()) {
             const auto current=raw(w);
-            if(w.id=="arp_rhythm")return valueLabel(w,current);
-            if(w.id=="vocoder_sibilance_type" && current==0)return "HP";
+            if (w.id=="arp_rhythm" || w.id=="noise_type" || w.id=="vocoder_sibilance_type" ||
+                w.id.endsWith("_sync")) return choiceLabel(w,current,true);
             if (current==w.value.getIntValue() && binding(w)==w.id) return w.baseline;
-            auto value=valueLabel(w,current);
+            auto value=choiceLabel(w,current,true);
             if(w.id=="osc_key_phase")
                 value=value=="Free running"?"Free run":value.replace(" degrees",String::fromUTF8("°"));
-            else if(w.id.endsWith("_sync"))
-                value=value.replace(" dotted","d").replace(" triplet","t");
             return value;
         }
         if (w.part && w.name.containsIgnoreCase(" preset")) {
@@ -2006,6 +2382,7 @@ private:
         if (w.name=="Clock source") return juce::StringArray{"Host","Internal","MIDI"}[int(processor.clockSource())];
 #if JUCE_WINDOWS
         if (w.name==rendererCaption) return view.rendererLabel();
+        if (w.name==fontSmoothingCaption) return skin.fontSmoothing()?"On":"Off";
 #endif
         if (w.name==firmwareSwitchCaption) return Processor::firmwareSwitchLabels[size_t(processor.firmwareSwitch())];
         if (w.name=="Audio buffer profile")
@@ -2078,6 +2455,7 @@ private:
                 refreshLcd();
             }
         }
+        else if (w.name==fontSmoothingCaption) setFontSmoothing(int(value)!=0);
 #endif
         else if (w.name==firmwareSwitchCaption) processor.setFirmwareSwitch(Processor::FirmwareSwitch(int(value)));
         else if (w.name=="Audio buffer profile") processor.setBufferProfile(int(value));
@@ -2088,6 +2466,26 @@ private:
         else if (w.name=="KS bank") setBrowser("bank",value);
         repaint(w.buttonBounds().expanded(4));
     }
+
+#if JUCE_WINDOWS
+    void setFontSmoothing(bool enabled) {
+        if (enabled==skin.fontSmoothing()) return;
+        String error;
+        if (!processor.setFontSmoothingPreference(enabled,error)) {
+            statusMessage=std::move(error);
+            return;
+        }
+        statusMessage.clear();
+        skin.setFontSmoothing(enabled);
+        captionLayouts.clear();
+        textSlots.clear();
+        panels.clear();
+        panelLayouts.clear();
+        authoredCaptions.clear();
+        warmedSections.clear();
+        rebuild();
+    }
+#endif
 
     void openMenu(const Widget& w,juce::Component& target) {
         if (w.id=="part_low" || w.id=="part_high") {
@@ -2139,7 +2537,7 @@ private:
         const juce::Component::SafePointer<juce::Component> trigger(&target);
         closeParameterEntry();
         closePicker();
-        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),current,scroll,skin.choiceFont,
+        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),current,scroll,skin.choiceFont,skin.fontSmoothing(),
             [self,trigger,apply=std::move(apply)](int result) {
                 if (!self) return;
                 self->cancelNoteLearn();
@@ -2171,6 +2569,7 @@ private:
 
     void closePicker() {
         cancelNoteLearn();
+        const auto closedTrigger=pickerTrigger;
         if (pickerTrigger) {
             pickerTrigger->getProperties().remove(soultrain::choiceMenuOpenProperty);
             pickerTrigger->repaint();
@@ -2184,7 +2583,35 @@ private:
             picker.reset();
             repaint(area);
         }
+        if (presetPathsPanel) {
+            const auto area=getLocalArea(presetPathsPanel.get(),presetPathsPanel->getLocalBounds());
+            presetPathsPanel.reset();
+            repaint(area);
+        }
         pickerPart=0;
+        if (auto* button=dynamic_cast<HitButton*>(closedTrigger.getComponent())) button->refreshPointerState();
+        if (closedTrigger && isShowing()) juce::Desktop::getInstance().getMainMouseSource().triggerFakeMove();
+    }
+
+    void openPresetPaths(juce::Component& trigger) {
+        closePicker();
+        updateBrowser();
+        const juce::Component::SafePointer<Canvas> self(this);
+        presetPathsPanel=std::make_unique<PresetPathsPanel>(skin,
+            [this](const String& action,const String& path,bool active){
+                send(message({{"action",action},{"path",path},{"value",active}}));
+                refreshBrowserSoon();
+            },[self]{
+                juce::MessageManager::callAsync([self]{if(self)self->closePicker();});
+            });
+        presetPathsPanel->setBounds(getLocalBounds().withSizeKeepingCentre(820,426));
+        presetPathsPanel->showPaths(browser["presetPaths"]);
+        pickerTrigger=&trigger;
+        trigger.getProperties().set(soultrain::choiceMenuOpenProperty,true);
+        trigger.repaint();
+        pickerLayer.setInterceptsMouseClicks(true,true);
+        pickerLayer.addAndMakeVisible(*presetPathsPanel);
+        if (presetPathsPanel->isShowing() && presetPathsPanel->getPeer()) presetPathsPanel->grabKeyboardFocus();
     }
 
     void toggleDrumSequencer() {
@@ -2288,7 +2715,7 @@ private:
 
     bool available(const Widget& w) const {
         const auto& name=w.name;
-        if (name=="Undo" || name=="Redo") return false;
+        if (w.historyButton()) return false;
         if (w.twoCoreToggle()) return !processor.isKStation() && !processor.isFirmwareLoading();
         if (w.part) {
             if (!processor.firmwareReady() || processor.isFirmwareLoading() || !lastPerformance) return false;
@@ -2330,6 +2757,7 @@ private:
             return;
         }
         if (name=="Columns") { openColumns(w); return; }
+        if (name==presetPathsCaption && w.hitButton) { openPresetPaths(*w.hitButton); return; }
         if (name==saveCurrentCaption && w.hitButton && processor.performanceMode()) {
             presentPicker(*w.hitButton,{String::fromUTF8("Save Performance…"),String::fromUTF8("Save selected part…")},
                           -1,false,[this](int option){
@@ -2450,8 +2878,10 @@ private:
     void closeParameterEntry() {
         if (!parameterEntry) return;
         const auto area=parameterEntry->getBounds();
+        editingParameter=nullptr;
         parameterEntry.reset();
         repaint(area);
+        refreshLcd();
     }
 
     void openParameterEntry(const SliderBinding& entry) {
@@ -2461,24 +2891,44 @@ private:
         const auto minimum=juce::roundToInt(slider.getMinimum())+offset;
         const auto maximum=juce::roundToInt(slider.getMaximum())+offset;
         const auto label=readoutLabel(widget);
+        editingParameter=&widget;
+        entryInPerformance=page=="Perf" && widget.range() && widget.part;
+        const auto readout=regions["lcdName"];
+        const auto style=readout["style"];
+        const auto bounds=entryInPerformance?faderReadout(widget):rectangle(readout["rect"]);
+        const auto ink=entryInPerformance?juce::Colour(0xff101011):
+            cssColour(style["colour"].toString(),soultrain::choiceInk);
+        const auto face=entryInPerformance?skin.font(12.f,400):
+            skin.font(std::max(9.f,float(style["fontSize"])),int(style["weight"]),true);
+        const auto align=entryInPerformance || style["align"].toString()=="right"?
+            juce::Justification::centredRight:juce::Justification::centredLeft;
+        const auto selection=ink.withAlpha(.25f);
         parameterEntry=std::make_unique<juce::TextEditor>(label);
         auto& editor=*parameterEntry;
         editor.setComponentID("soultrain-parameter-entry");
-        editor.setBounds(juce::Rectangle<int>(58,24).withCentre(entry.caption.getCentre().roundToInt())
-            .constrainedWithin(getLocalBounds()));
-        editor.setFont(skin.font(14.f,600));
-        editor.setJustification(juce::Justification::centred);
-        editor.setIndents(2,0);
-        editor.setColour(juce::TextEditor::backgroundColourId,juce::Colour(0xfff2f6fa));
-        editor.setColour(juce::TextEditor::textColourId,juce::Colour(0xff203349));
-        editor.setColour(juce::TextEditor::outlineColourId,juce::Colour(0xff587d9e));
-        editor.setColour(juce::TextEditor::focusedOutlineColourId,juce::Colour(0xff587d9e));
+        editor.setBounds(bounds.getSmallestIntegerContainer());
+        editor.setFont(face);
+        editor.setJustification(align);
+        editor.setBorder(juce::BorderSize<int>{0});
+        editor.setIndents(0,0);
+        editor.setColour(juce::TextEditor::backgroundColourId,juce::Colours::transparentBlack);
+        editor.setColour(juce::TextEditor::textColourId,ink);
+        editor.setColour(juce::TextEditor::highlightedTextColourId,ink);
+        editor.setColour(juce::TextEditor::highlightColourId,selection);
+        editor.setColour(juce::TextEditor::outlineColourId,juce::Colours::transparentBlack);
+        editor.setColour(juce::TextEditor::focusedOutlineColourId,juce::Colours::transparentBlack);
+        editor.setColour(juce::CaretComponent::caretColourId,ink);
+        if (!skin.fontSmoothing()) editor.setCachedComponentImage(new SharpTextField(editor));
         editor.setTooltip(label+" ("+String(minimum)+" to "+String(maximum)+")");
         editor.setText(String(juce::roundToInt(slider.getValue())+offset),false);
+        if (!entryInPerformance) editor.setLookAndFeel(&lcdEntryLook);
 
         const juce::Component::SafePointer<Canvas> self(this);
         const juce::Component::SafePointer<juce::TextEditor> field(&editor);
         const juce::Component::SafePointer<juce::Slider> control(&slider);
+        editor.onTextChange=[field,selection]{
+            if (field) field->setColour(juce::TextEditor::highlightColourId,selection);
+        };
         const auto cancel=[self,field] {
             juce::MessageManager::callAsync([self,field] {
                 if (self && field && self->parameterEntry.get()==field.getComponent())
@@ -2487,11 +2937,11 @@ private:
         };
         editor.onEscapeKey=cancel;
         editor.onFocusLost=cancel;
-        editor.onReturnKey=[self,field,control,offset,minimum,maximum,firmware=processor.osFile,
+        editor.onReturnKey=[self,field,control,offset,minimum,maximum,parameterId=binding(widget),firmware=processor.osFile,
                             part=processor.currentPart(),performance=processor.performanceMode()] {
             if (!field) return;
             const auto text=field->getText().trim();
-            juce::MessageManager::callAsync([self,field,control,offset,minimum,maximum,firmware,part,performance,text] {
+            juce::MessageManager::callAsync([self,field,control,offset,minimum,maximum,parameterId,firmware,part,performance,text] {
                 if (!self || !field || self->parameterEntry.get()!=field.getComponent()) return;
                 if (!control || !control->isEnabled() || self->processor.isFirmwareLoading() ||
                     self->processor.osFile!=firmware || self->processor.performanceMode()!=performance ||
@@ -2501,26 +2951,38 @@ private:
                 }
                 const bool negative=text.startsWithChar('-');
                 const auto digits=negative || text.startsWithChar('+')?text.substring(1):text;
-                const auto validNumber=digits.isNotEmpty() && digits.length()<=9 && digits.containsOnly("0123456789");
-                const auto value=validNumber?digits.getIntValue()*(negative?-1:1):0;
-                if (!validNumber || value<minimum || value>maximum) {
-                    const juce::Colour invalid(0xffac4039);
-                    field->setColour(juce::TextEditor::outlineColourId,invalid);
-                    field->setColour(juce::TextEditor::focusedOutlineColourId,invalid);
+                if (digits.isEmpty() || !digits.containsOnly("0123456789")) {
+                    field->setColour(juce::TextEditor::highlightColourId,juce::Colour(0x96ac4039));
                     field->selectAll();
                     return;
                 }
+                // Saturate the magnitude while parsing so long pasted numbers also clamp safely.
+                const auto limit=std::max(std::abs(int64_t(minimum)),std::abs(int64_t(maximum)))+1;
+                int64_t magnitude=0;
+                auto cursor=digits.getCharPointer();
+                while (!cursor.isEmpty() && magnitude<limit)
+                    magnitude=std::min(limit,magnitude*10+int(cursor.getAndAdvance()-'0'));
+                const auto value=int(juce::jlimit(int64_t(minimum),int64_t(maximum),negative?-magnitude:magnitude));
+                self->adjustedParameter=self->editingParameter;
+                self->adjustmentExpires=juce::Time::getMillisecondCounterHiRes()+1800.;
                 self->closeParameterEntry();
                 const auto rawValue=value-offset;
                 if (control && control->getValue()!=rawValue) {
+                    self->processor.forgetEffectLevels(parameterId);
                     const juce::Slider::ScopedDragNotification gesture(*control);
                     control->setValue(rawValue,juce::sendNotificationSync);
                 }
+                self->refreshLcd();
             });
         };
         pickerLayer.addAndMakeVisible(editor);
         if (editor.isShowing() && editor.getPeer()) editor.grabKeyboardFocus();
-        editor.selectAll();
+        if (entryInPerformance) editor.selectAll();
+        else {
+            editor.setCaretPosition(0);
+            editor.setHighlightedRegion({0,editor.getTotalNumChars()});
+        }
+        refreshLcd();
         repaint(editor.getBounds());
     }
 
@@ -2554,6 +3016,7 @@ private:
         control.setComponentID(String(partFor(w))+":"+binding(w));
         control.setEnabled(available(w));
         entry.attachment=std::make_unique<juce::SliderParameterAttachment>(*parameterToEdit,control,nullptr);
+        if (w.fader) w.fader->initialiseThumb();
         control.onDragStart=[this,widget=&w]{
             adjustedParameter=nullptr;
             draggedParameter=widget;
@@ -2565,7 +3028,10 @@ private:
             refreshLcd();
         };
         control.onValueChange=[this,widget=&w]{
+            if (widget->fader && widget->fader->moveThumb() && !isTimerRunning(FaderAnimationTimer))
+                startTimer(FaderAnimationTimer,16);
             if (draggedParameter==widget) {
+                processor.forgetEffectLevels(binding(*widget));
                 adjustedParameter=widget;
                 refreshLcd();
             }
@@ -2578,7 +3044,7 @@ private:
 
     void addWave(const Widget& w) {
         auto native=std::make_unique<soultrain::WaveIndicator>(skin.wave,skin.wave.choicesFor(model),
-            unsigned(oscillatorFor(w)+1),raw(w));
+            unsigned(oscillatorFor(w)+1),raw(w),skin.fontSmoothing());
         native->setSize(int(skin.wave.width),int(skin.wave.height));
         native->setTransform(juce::AffineTransform::translation(w.waveRect.getPosition()-skin.wave.face.getPosition()));
         native->setEnabled(available(w));
@@ -2613,6 +3079,8 @@ private:
             for (const auto& ink:*captions) {
                 if (ink["text"]=="on/off" && removedSwitch.contains(rectangle(ink["rect"]).getCentre())) continue;
                 const auto box=rectangle(ink["rect"]);
+                if (box.getX()>1280.f && box.getY()<60.f &&
+                    (ink["text"]==String::fromUTF8("↶") || ink["text"]==String::fromUTF8("↷"))) continue;
                 if (ink["text"]=="SoulTrain" && box.getY()>915.f && box.getX()<160.f) continue;
 #if JUCE_WINDOWS
                 // Effect variants share nearly all of their glyphs and glows.
@@ -2645,6 +3113,42 @@ private:
     void addFixedText(const String& name,const juce::var& layout) {
         const auto& captions=prepareFixedText(name,layout);
         fixedText.insert(fixedText.end(),captions.begin(),captions.end());
+    }
+
+    void compactFooter() {
+        footerShift=0;
+        const auto version=std::find_if(fixedText.begin(),fixedText.end(),[](const auto& text){
+            return text.bounds.getY()>915.f && text.bounds.getX()>72.f && text.bounds.getX()<105.f;
+        });
+        if (version==fixedText.end()) return;
+        const auto divider=rectangle(regions["firmwareTrigger"]["rect"]).getX();
+        if (divider<=0.f) return;
+        footerShift=std::min(0,juce::roundToInt(version->bounds.getX()+version->textWidth()+14.f-divider));
+        const juce::Point<float> delta{float(footerShift),0.f};
+        for (auto& text:fixedText)
+            if (text.bounds.getY()>915.f && text.bounds.getX()>divider && text.bounds.getX()<540.f)
+                text.translate(delta,true);
+        for (auto& widget:widgets)
+            if (widget.name=="Select firmware") widget.moveButton(delta);
+    }
+
+    void linkFmCaptions() {
+        fmCaptionLinks={};
+        if (page!="Main") return;
+        const std::array<String,3> labels{"fm env","attack","decay"};
+        std::array<Rect,3> positions;
+        for (size_t i=0;i<labels.size();++i) {
+            const auto label=std::find_if(fixedText.begin(),fixedText.end(),[&](const auto& ink){
+                return ink.bounds.getY()>650.f && ink.bounds.getY()<675.f && ink.current==labels[i];
+            });
+            if (label==fixedText.end()) return;
+            positions[i]=label->bounds;
+        }
+        for (size_t i=0;i<fmCaptionLinks.size();++i) {
+            const auto start=positions[i].getRight()+6.f;
+            const auto length=positions[i+1].getX()-6.f-start;
+            fmCaptionLinks[i]={start,std::floor(positions[i].getCentreY()),std::max(0.f,length),1.f};
+        }
     }
 
 #if JUCE_WINDOWS
@@ -2769,6 +3273,7 @@ private:
         if(editsTags)styleTagInput(*input);
         else input->setColour(juce::TextEditor::textColourId,w.textColour);
         input->setFont(font(std::max(11.f,w.fontSize)));
+        if (!skin.fontSmoothing()) input->setCachedComponentImage(new SharpTextField(*input));
         input->setJustification(juce::Justification::centredLeft);
         input->setBorder(juce::BorderSize<int>{0});
         input->setIndents(7,0);
@@ -2824,6 +3329,25 @@ private:
             if (w.choiceGroup>=0) refreshChoiceGroup(choiceGroups[size_t(w.choiceGroup)]);
             else if (!w.id.isEmpty()) repaint(dirty);
         };
+        if (w.role=="tab" && !w.lampArt.isEmpty()) {
+            const auto effect=std::find(effectNames.begin(),effectNames.end(),w.name);
+            if (effect!=effectNames.end()) {
+                const auto slot=Processor::Effect(effect-effectNames.begin());
+                auto led=std::make_unique<HitButton>("Toggle "+w.name,Rollover::None);
+                led->setComponentID("effectLed:"+w.name);
+                led->setTitle(led->getName());
+                led->setMouseCursor(juce::MouseCursor::PointingHandCursor);
+                led->setBounds(w.lampArt.expanded(3.f).getSmallestIntegerContainer()-button->getPosition());
+                led->onStateChange=[this,dirty]{repaint(dirty);};
+                led->onClick=[this,slot,control=led.get()]{
+                    control->finishPressPreview();
+                    processor.toggleEffect(slot);
+                    refreshPaintedValues();
+                    refreshLcd();
+                };
+                button->addIndicator(std::move(led));
+            }
+        }
         addAndMakeVisible(*button);
         if (w.bounds.isEmpty()) button->setVisible(false);
         buttons.push_back(std::move(button));
@@ -2881,7 +3405,7 @@ private:
                 widget.bounds=widget.bounds.withWidth(buttonWidth);
                 if (caption!=fixedText.end()) {
                     *caption=soultrain::Caption(skin.font(widget.fontSize,widget.fontWeight),widget.bounds,
-                        widget.bounds,widget.textColour,{},1.f,juce::Justification::centred);
+                        widget.bounds,widget.textColour,{},1.f,juce::Justification::centred,skin.fontSmoothing());
                     caption->set(label);
                 }
             };
@@ -2932,7 +3456,10 @@ private:
             if (requested->effect==sections.effect && requested->voices==sections.voices &&
                 requested->arp==sections.arp && requested->chorusOptions==sections.chorusOptions) return;
 #if JUCE_WINDOWS
-            if (replaceSections(*requested)) return;
+            if (replaceSections(*requested)) {
+                if (isShowing()) juce::Desktop::getInstance().getMainMouseSource().triggerFakeMove();
+                return;
+            }
 #endif
         }
         if (requested) sections=*requested;
@@ -2941,6 +3468,7 @@ private:
         if (auto* frame=dynamic_cast<SkinFrame*>(getCachedComponentImage())) frame->pageChanged();
 #endif
         repaint();
+        if (isShowing()) juce::Desktop::getInstance().getMainMouseSource().triggerFakeMove();
     }
 
 #if JUCE_WINDOWS
@@ -3011,6 +3539,8 @@ private:
         lastLoading=processor.isFirmwareLoading();
         if (model.isEmpty() || !lastLoading) model=processor.isKStation()?"K":"KS";
         page=model=="K" && selectedPage=="Perf"?"Main":selectedPage;
+        outputGainPanel.setVisible(page=="Setup");
+        if (outputGainPanel.isVisible()) outputGainPanel.refresh();
         if (page!=oldPage || model!=oldModel) sections.chorusOptions=false;
         if (oldModel.isNotEmpty() && oldModel!=model) {
             pwm.fill(0);pitch.fill(0);filterMode=0;mixerMode=0;sections.arp=sections.voices=false;
@@ -3093,6 +3623,20 @@ private:
             for (const auto& node:*nodes)
                 if (node["label"]!=effectsMasterCaption && (page!="Perf" || node["label"]!="Enable Performance"))
                     widgets.emplace_back(node);
+        compactFooter();
+        linkFmCaptions();
+        if (page=="Browser") {
+            const auto remove=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Remove source";});
+            if (remove!=widgets.end()) {
+                Widget paths(juce::var{});
+                paths.name=paths.baseline=presetPathsCaption;
+                paths.role="button";
+                paths.visualType="small-button";
+                paths.fontSize=13.f;
+                paths.bounds=remove->bounds.withX(remove->bounds.getRight()+8.f).withWidth(78.f);
+                widgets.push_back(std::move(paths));
+            }
+        }
         if (usesEffects()) {
             if (sections.effect==chorusEffect)
                 if (auto gear=chorusGear(file)) widgets.push_back(std::move(*gear));
@@ -3159,7 +3703,11 @@ private:
                 renderer.bounds=renderer.bounds.withPosition(setupSynthX,735.f).withWidth(200.f);
                 renderer.caption=renderer.bounds.withY(712.f).withHeight(19.f);
                 renderer.artAnchor=renderer.bounds.getPosition();
+                auto smoothing=renderer;
+                smoothing.name=fontSmoothingCaption;
+                smoothing.moveButton({renderer.bounds.getWidth()+14.f,0.f});
                 widgets.push_back(std::move(renderer));
+                widgets.push_back(std::move(smoothing));
             }
 #endif
         }
@@ -3354,6 +3902,7 @@ private:
                 lastFxLights=next;
             }
         } else if (page=="Setup") {
+            outputGainPanel.refresh();
             auto next=setupValues();
             changed|=next!=lastSetupValues;
             lastSetupValues=std::move(next);
@@ -3529,7 +4078,7 @@ private:
         closePicker();
         const juce::Component::SafePointer<Canvas> self(this);
         const auto anchor=getLocalArea(trigger,trigger->getLocalBounds()).toFloat();
-        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),-1,false,skin.choiceFont,[self](int){
+        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),-1,false,skin.choiceFont,skin.fontSmoothing(),[self](int){
             juce::MessageManager::callAsync([self]{if(self)self->closePicker();});
         });
         picker->allowMultiple(std::move(checks),[this,keys](int index,bool visible){
@@ -3565,8 +4114,8 @@ private:
         const auto selected=rectangle(regions["browserSelected"]["rect"]);
         g.setColour(juce::Colour(0xff101011));
         g.setFont(skin.font(12.f,700));
-        g.drawFittedText(selectedPatchName,selected.withWidth(selected.getWidth()+tagFieldOffset).getSmallestIntegerContainer(),
-                         juce::Justification::centredLeft,1,1.f);
+        soultrain::fittedControlText(g,selectedPatchName,selected.withWidth(selected.getWidth()+tagFieldOffset).getSmallestIntegerContainer(),
+                                    juce::Justification::centredLeft,skin.fontSmoothing(),1,1.f);
         auto strip=rectangle(regions["tableHeader"]["rect"]);
         strip.setRight(rectangle(regions["tableFrame"]["rect"]).getRight()-1.f);
         if (!g.clipRegionIntersects(strip.getSmallestIntegerContainer())) return;
@@ -3583,8 +4132,8 @@ private:
             const bool sortable=column>0;
             const bool sorted=sortable && column==sortColumn;
             g.setColour(juce::Colour(0xff18232d));
-            g.drawFittedText(header.label,caption.withTrimmedRight(sortable?12.f:0.f).getSmallestIntegerContainer(),
-                header.key=="favourite"?juce::Justification::centred:juce::Justification::centredLeft,1,1.f);
+            soultrain::fittedControlText(g,header.label,caption.withTrimmedRight(sortable?12.f:0.f).getSmallestIntegerContainer(),
+                header.key=="favourite"?juce::Justification::centred:juce::Justification::centredLeft,skin.fontSmoothing(),1,1.f);
             if (sortable) {
                 const auto arrowX=std::min(caption.getX()+headerFont.getStringWidthFloat(header.label)+7.f,
                                            caption.getRight()-3.f);
@@ -3612,6 +4161,7 @@ private:
         if (!force && browser.getDynamicObject()==next.getDynamicObject()) return;
         const auto previous=browser;
         browser=std::move(next);
+        if (presetPathsPanel) presetPathsPanel->showPaths(browser["presetPaths"]);
         if (page=="Perf") {
             for (const auto& widget:widgets)
                 if (widget.part && widget.picker() && widget.id.isEmpty()) repaint(widget.buttonBounds());
@@ -3723,8 +4273,8 @@ private:
             } else {
                 g.setFont(col.key=="name" && semibold?juce::Font(semibold).withPointHeight(13):font(13));
                 g.setColour(juce::Colour(browserTextColour));
-                g.drawText(makeText(item,col.key),cell.reduced(8,0).getSmallestIntegerContainer(),
-                           juce::Justification::centredLeft,true);
+                soultrain::controlText(g,makeText(item,col.key),cell.reduced(8,0),
+                                      juce::Justification::centredLeft,skin.fontSmoothing(),true);
             }
         }
     }
@@ -3778,6 +4328,7 @@ private:
         editor->setFont(skin.font(12.f,500));
         editor->setColour(juce::TextEditor::backgroundColourId,juce::Colour(0xfff2f6fa));
         styleTagInput(*editor);
+        if (!skin.fontSmoothing()) editor->setCachedComponentImage(new SharpTextField(*editor));
         editor->setColour(juce::TextEditor::focusedOutlineColourId,juce::Colour(0xff587d9e));
         editor->setText(item["tags"].toString(),false);
         const juce::Component::SafePointer<Canvas> self(this);
@@ -3823,7 +4374,24 @@ private:
         editor->moveCaretToEnd();
     }
 
+    void animateFaders() {
+        const auto now=juce::Time::getMillisecondCounterHiRes();
+        bool running=false;
+        for (const auto& slider:sliders) {
+            const auto& widget=*slider.widget;
+            if (auto* fader=widget.fader) {
+                const auto previous=fader->thumbPosition();
+                running=fader->advanceThumb(now) || running;
+                const auto current=fader->thumbPosition();
+                if (current!=previous) repaint(faderThumbPaintBounds(widget,previous)
+                    .getUnion(faderThumbPaintBounds(widget,current)).getSmallestIntegerContainer());
+            }
+        }
+        if (!running) stopTimer(FaderAnimationTimer);
+    }
+
     void timerCallback(int timer) override {
+        if (timer==FaderAnimationTimer) {animateFaders();return;}
         if (!isShowing()) {
             if (noteLearnToken) closePicker();
             stopTimer(DrumEditorTimer);
