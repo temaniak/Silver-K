@@ -28,9 +28,15 @@ constexpr int width=1486, height=942;
 constexpr auto firmwareSwitchCaption="On firmware change";
 constexpr auto drumVoiceEditCaption="Drum Edit";
 constexpr auto effectsMasterCaption="All effects On/Off";
-constexpr float setupSynthX=60.f,setupDataX=536.328125f,originalSetupDataX=1011.65625f;
+constexpr int setupSynthX=60,setupDataX=537,setupGainX=1013,setupTop=182;
+constexpr int setupSynthWidth=436,setupDataWidth=435,setupGainWidth=407;
+constexpr int setupFieldsY=249,setupSecondRowY=326,setupAudioY=443,setupBufferY=510;
+constexpr int setupResourcesY=371,setupActionsY=546,setupStatusY=593,setupGap=14;
 using String=juce::String;
 using Rect=juce::Rectangle<float>;
+const auto chooseDataFolderCaption=String::fromUTF8("Choose Silver-K folder…");
+const juce::Colour setupInk(0xff101011),setupMutedInk(0xff536174),setupDivider(0x381c2a3b);
+const juce::Rectangle<int> setupPathBounds{setupDataX,setupSecondRowY,setupDataWidth-43,soultrain::setupControlHeight};
 const auto exportSysExCaption=String::fromUTF8("Export .syx…");
 const auto exportSilverKCaption=String::fromUTF8("Export .silver-k…");
 const auto saveCurrentCaption=String::fromUTF8("Save current…");
@@ -475,7 +481,6 @@ struct Widget {
           textColour(cssColour(v["style"]["colour"].toString(),juce::Colour(0xff84ddf8))),
           fontSize(float(v["style"]["fontSize"])),fontWeight(int(v["style"]["weight"])),
           selected(bool(v["selected"])), disabled(bool(v["disabled"])) {
-        artWidth=bounds.getWidth();
         // The layout stores positions within the group, including lamps that edit independent flags.
         if (led() && (id.startsWith("lfo1_") || id.startsWith("lfo2_"))) {
             const auto flag=id.substring(5);
@@ -503,6 +508,7 @@ struct Widget {
                visualType.isNotEmpty() && visualType!="checkbox";
     }
     int standardHeight() const {
+        if (setupControl) return soultrain::setupControlHeight;
         if (visualType=="choice") return soultrain::choiceBoxHeight;
         if (visualType=="small-button" || visualType=="summary" ||
             (visualType=="button" && art.isNotEmpty() && !sortHeader())) return soultrain::regularButtonHeight;
@@ -541,8 +547,8 @@ struct Widget {
     float fontSize;
     int fontWeight;
     bool selected,disabled;
-    bool choiceDown=false;
-    float artScaleY=1.f,artWidth=0.f;
+    bool choiceDown=false,setupControl=false;
+    float artScaleY=1.f;
     HitButton* hitButton=nullptr;
     HitSlider* fader=nullptr;
 };
@@ -559,7 +565,7 @@ public:
         return isEnabled() && ((clickFinished?isMouseOver():isOver()) || keyboardFocus || menuOpen());
     }
     soultrain::ChoiceState choiceState() const {
-        return soultrain::choiceState(isEnabled(),menuOpen() || showsPress(),showsRollover());
+        return soultrain::choiceState(isEnabled(),menuOpen(),clickFinished?isMouseOver():isOver());
     }
     void addIndicator(std::unique_ptr<HitButton> control) {
         indicator=std::move(control);
@@ -602,8 +608,7 @@ public:
     }
 
     void focusGained(FocusChangeType cause) override {
-        // Menu selection restores focus directly. Tab navigation still gets a cue.
-        setKeyboardFocusHighlight(rollover==Rollover::Choice?cause==focusChangedByTabKey:cause!=focusChangedByMouseClick);
+        setKeyboardFocusHighlight(rollover!=Rollover::Choice && cause!=focusChangedByMouseClick);
         juce::Button::focusGained(cause);
     }
     void focusLost(FocusChangeType cause) override {
@@ -745,7 +750,7 @@ public:
         const auto maxContentWidth=width-2*screenInset-2*menuInset;
         float widest=0.f;
         for (const auto& label:labels) widest=std::max(widest,font.getStringWidthFloat(label));
-        const auto columnWidth=std::min(maxContentWidth,int(std::ceil(widest))+textLeft+textRight);
+        const auto columnWidth=juce::jlimit(120,maxContentWidth,int(std::ceil(widest))+textLeft+textRight);
         rows=std::min(fitting,labels.size());
         if (!useList) {
             columns=juce::jlimit(1,maxContentWidth/columnWidth,(labels.size()+fitting-1)/fitting);
@@ -797,9 +802,10 @@ public:
     }
 
     void fitToMenu() {
-        const auto footprint=menu.expanded(13,18).getIntersection({0,0,width,height});
+        const auto footprint=menu.expanded(27,32).getIntersection({0,0,width,height});
         const auto offset=footprint.getPosition();
         menu-=offset;
+        shadow=soultrain::rectangularShadow(menu,18,5);
         for (auto* child:getChildren()) child->setTopLeftPosition(child->getPosition()-offset);
         setBounds(footprint);
     }
@@ -824,12 +830,15 @@ public:
     }
 
     void paint(juce::Graphics& g) override {
-        if (!menu.reduced(2).contains(g.getClipBounds()))
-            juce::DropShadow(juce::Colour(0x77000000),12,{0,5}).drawForRectangle(g,menu);
+        if (shadow.visibleIn(g.getClipBounds())) {
+            g.setColour(juce::Colour(0x77000000));
+            g.drawImage(shadow.image,shadow.bounds,juce::RectanglePlacement::stretchToFit,true);
+        }
         g.setGradientFill(juce::ColourGradient(juce::Colour(0xff303e4e),menu.getTopLeft().toFloat(),
-                                              juce::Colour(0xff1f2c3a),menu.getBottomRight().toFloat(),false));
+                                              juce::Colour(0xff1f2c3a),menu.getBottomLeft().toFloat(),false));
         g.fillRect(menu);
-        soultrain::paintChoiceFrame(g,menu.toFloat(),soultrain::ChoiceState::open);
+        g.setColour(soultrain::choiceOpenBorder);
+        g.drawRect(menu.toFloat(),2.f);
         for (int i=0;i<int(cells.size());++i) {
             const auto& cell=*cells[size_t(i)];
             if (!g.clipRegionIntersects(cell.getBounds())) continue;
@@ -874,7 +883,7 @@ public:
     }
 
 private:
-    static constexpr int screenInset=8,menuInset=6,textLeft=20,textRight=6;
+    static constexpr int screenInset=8,menuInset=6,textLeft=20,textRight=7;
     juce::StringArray labels;
     int chosen;
     bool useList;
@@ -888,6 +897,7 @@ private:
     uint32_t lastTyped=0;
     String typed;
     juce::Rectangle<int> menu;
+    soultrain::ControlShadow shadow;
     juce::ListBox list{"Choices",this};
     std::vector<std::unique_ptr<HitButton>> cells;
 
@@ -935,7 +945,7 @@ private:
         auto& caption=captions[size_t(index)];
         caption.set(font,labels[index],box.getWidth());
         caption.draw(g,box,juce::Justification::centredLeft,ink,1.f,
-                     checked?soultrain::ChoiceGlow::normal:soultrain::ChoiceGlow::none,smoothText);
+                     checked?soultrain::ChoiceGlow::selection:soultrain::ChoiceGlow::none,smoothText);
     }
 };
 
@@ -1162,7 +1172,7 @@ public:
         pickerLayer.setBounds(getLocalBounds());
         pickerLayer.setAlwaysOnTop(true);
         addAndMakeVisible(pickerLayer);
-        outputGainPanel.setBounds(1012,180,414,321);
+        outputGainPanel.setBounds(setupGainX-4,setupTop,setupGainWidth+4,298);
         addChildComponent(outputGainPanel);
         addMouseListener(this,true);
         rebuild();
@@ -1208,6 +1218,17 @@ public:
         for (const auto& [widget,shadow]:buttonShadows)
             if (shadow.visibleIn(shadowClip) && widget->hitButton && widget->hitButton->isVisible())
                 shadow.paint(g,captionOpacity(widget->bounds)*(widget->historyButton()?.5f:1.f));
+        for (const auto& w:widgets) {
+            const auto choice=w.choiceControl();
+            if (!choice && !(w.setupControl && w.standardButton())) continue;
+            if (w.bounds.isEmpty() || !w.hitButton || !w.hitButton->isVisible()) continue;
+            const auto bounds=w.buttonBounds();
+            if (!g.clipRegionIntersects(bounds.expanded(soultrain::choiceShadowMargin))) continue;
+            if (choice)
+                soultrain::paintChoiceShadow(g,bounds,w.hitButton->choiceState(),choiceOpacity(w));
+            else if (!bounds.contains(shadowClip))
+                soultrain::paintFieldShadow(g,bounds,juce::Colour(0x88000000),false);
+        }
 
         const bool effectsPage=usesEffects();
         const bool listPage=page=="Browser" || page=="Perf";
@@ -1287,7 +1308,10 @@ private:
     Callbacks host;
     const juce::File assets;
     soultrain::SkinArt skin;
-    soultrain::OutputGainPanel outputGainPanel{processor,skin};
+    soultrain::OutputGainPanel outputGainPanel{processor,skin,
+        [this](juce::Component& trigger,juce::StringArray choices,int current,std::function<void(int)> apply) {
+            presentPicker(trigger,std::move(choices),current,false,std::move(apply));
+        }};
     std::map<String,juce::var> layouts;
     std::map<String,juce::var> chorusLayouts;
     std::unique_ptr<soultrain::DrumSequencer> drumSequencer;
@@ -1812,9 +1836,10 @@ private:
         };
         cover(512,405);
         cover(987,602);
-        g.setColour(juce::Colour(0x397a8194));
-        g.fillRect(515.5f,180.f,1.f,590.f);
-        g.fillRect(992.f,180.f,1.f,590.f);
+        g.setColour(setupDivider);
+        g.fillRect(setupDataX-21,setupTop,1,569);
+        g.fillRect(setupGainX-21,setupTop,1,569);
+        g.fillRect(setupSynthX,setupAudioY-13,setupSynthWidth,1);
 
         g.setColour(juce::Colour(0xf0171d26));
         g.fillRect(0,910,width,1);
@@ -1836,36 +1861,87 @@ private:
     }
 
     void paintSetup(juce::Graphics& g) const {
-        constexpr float cardWidth=414.f;
-        const auto title=juce::Colour(0xff253c57),body=juce::Colour(0xff4a5667);
+        const auto label=[&](const String& value,Rect area,float size,int weight,juce::Colour colour=setupInk) {
+            g.setColour(colour);
+            g.setFont(skin.font(size,weight));
+            soultrain::fittedControlText(g,value,area.toNearestIntEdges(),juce::Justification::centredLeft,
+                                        skin.fontSmoothing(),1,.85f);
+        };
+        const auto title=[&](const String& value,int x,int y,int w) {
+            label(value,{float(x),float(y),float(w),24.f},18.f,700);
+        };
+        title("Synth & MIDI",setupSynthX,setupTop,setupSynthWidth);
+        title("Audio & Processing",setupSynthX,setupAudioY,setupSynthWidth);
+        title("Data & Skin",setupDataX,setupTop,setupDataWidth);
+        const Rect clockNote{float(setupSynthX),375.f,float(setupSynthWidth),35.f};
+        g.setColour(setupInk);
+        g.setFont(skin.font(13.f));
+        soultrain::fittedControlText(g,
+            "Clock source is shared by the instance. Set LFO, effect and arpeggiator divisions in their blocks.",
+            clockNote.toNearestIntEdges(),juce::Justification::topLeft,skin.fontSmoothing(),2,1.f);
+        const auto worker=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.twoCoreToggle();});
+        if (worker!=widgets.end())
+            label(worker->name,worker->caption,12.f,500);
+        label("Internal processing settings apply between completed audio blocks.",
+              {float(setupSynthX),596.f,float(setupSynthWidth),18.f},13.f,400);
 #if JUCE_WINDOWS
         const auto graphicsStatus=view.rendererStatus();
         if (graphicsStatus.isNotEmpty())
-            text(g,graphicsStatus,{setupSynthX+215.f,740.f,199.f,24.f},body,12.f,juce::Justification::centredLeft);
+            label(graphicsStatus,{float(setupSynthX),738.f,float(setupSynthWidth),24.f},12.f,400,setupMutedInk);
 #endif
-        const auto line=[&](const String& content,float y,juce::Colour colour,float size=13.f){
-            text(g,content,{setupDataX,y,cardWidth,20.f},colour,size,juce::Justification::centredLeft);
+        const auto line=[&](const String& value,int y,int offset=0,int weight=400,float size=12.f,
+                            juce::Colour colour=setupInk) {
+            label(value,{float(setupDataX+offset),float(y),float(setupDataWidth-offset),18.f},size,weight,colour);
         };
-        line("Silver-K folder",293.f,title);
-        line(processor.dataFolder.getFullPathName(),316.f,body);
-        line("ROMs",392.f,title);
-        line("K-Station 2.1.01 and KS 2.1.02 firmware (BIN, SYX or ZIP)",413.f,body);
-        line("KS factory Data MIDI with programs and performances.",434.f,body);
-        line("KS Wave ROM. A zero ROM is created if needed.",455.f,body);
-        line("Patches   Presets and banks, including ZIP archives",486.f,title);
-        line("Skins        Custom skins",512.f,title);
-        line("Click Rescan after adding or replacing files.",540.f,body);
-        if(processor.isFirmwareLoading())
-            line("Loading firmware...",618.f,body);
-        else {
-            const auto lines=juce::StringArray::fromLines(processor.dataFolderStatus());
-            for(int i=0;i<lines.size();++i)line(lines[i],618.f+20.f*float(i),body);
+        const auto divider=[&](int y) {
+            g.setColour(juce::Colour(0xffbdc7cf));
+            g.fillRect(setupDataX,y,setupDataWidth,1);
+        };
+
+        line("Silver-K folder",setupSecondRowY-22);
+        soultrain::paintChoiceShadow(g,setupPathBounds,soultrain::ChoiceState::normal);
+        soultrain::paintChoiceBox(g,setupPathBounds,soultrain::ChoiceState::normal);
+        const auto path=setupPathBounds.toFloat().reduced(12.f,0.f);
+        auto& pathCaption=choiceCaptions["setupFolderPath"];
+        pathCaption.set(skin.choiceFont,processor.dataFolder.getFullPathName(),path.getWidth());
+        pathCaption.draw(g,path,juce::Justification::centredLeft,soultrain::choiceInk,1.f,
+                         soultrain::ChoiceGlow::normal,skin.fontSmoothing());
+
+        line("ROMs",setupResourcesY+4,0,700);
+        line("K-Station 2.1.01 and KS 2.1.02 firmware (BIN, SYX or ZIP)",setupResourcesY+25);
+        line("KS factory Data MIDI with programs and performances.",setupResourcesY+42);
+        line("KS Wave ROM. A zero ROM is created if needed.",setupResourcesY+59);
+        divider(setupResourcesY+82);
+        line("Patches",setupResourcesY+87,0,700);
+        line("Presets and banks, including ZIP archives",setupResourcesY+87,64);
+        divider(setupResourcesY+112);
+        line("Skins",setupResourcesY+117,0,700);
+        line("Custom skins",setupResourcesY+117,64);
+        divider(setupResourcesY+142);
+        line("Click Rescan after adding or replacing files.",setupResourcesY+148,0,400,11.f,setupMutedInk);
+
+        auto statusY=setupStatusY;
+        const auto resources=juce::StringArray::fromLines(processor.dataFolderStatus().replace(" · KS Data: ","\nKS Data: "));
+        for (int row=0;row<resources.size();++row) {
+            const auto& item=resources[row];
+            const auto split=item.indexOf(": ");
+            if (split<0) line(item,statusY+5);
+            else {
+                const auto name=item.substring(0,split+1);
+                const auto detail=item.substring(split+2);
+                if (detail!="missing")
+                    line(String::fromUTF8("✓"),statusY+5,2,700,14.f,juce::Colour(0xff27834b));
+                line(name,statusY+5,22,700);
+                line(detail,statusY+5,26+skin.font(12.f,700).getStringWidth(name),400,12.f,setupMutedInk);
+            }
+            if (row+1<resources.size()) divider(statusY+27);
+            statusY+=28;
         }
         const auto status=setupStatus();
         if (status.isEmpty()) return;
-        g.setColour(body);
-        g.setFont(font(13));
-        soultrain::fittedControlText(g,status,Rect(setupDataX,687.f,cardWidth,72.f).getSmallestIntegerContainer(),
+        g.setColour(setupMutedInk);
+        g.setFont(font(12));
+        soultrain::fittedControlText(g,status,{setupDataX,statusY+8,setupDataWidth,60},
                                     juce::Justification::topLeft,skin.fontSmoothing(),3);
     }
 
@@ -2091,6 +2167,8 @@ private:
 
     juce::Rectangle<int> mainWidgetPaintBounds(const Widget& w) const {
         if (w.standardButton()) return w.buttonBounds();
+        if (w.choiceControl())
+            return w.buttonBounds().expanded(soultrain::choiceShadowMargin).getUnion(w.caption.toNearestIntEdges());
         auto bounds=w.bounds.getUnion(w.caption);
         const auto transform=widgetArtTransform(w);
         const auto includeArt=[&](const String& state){
@@ -2111,14 +2189,14 @@ private:
         return bounds.expanded(2.f).getSmallestIntegerContainer();
     }
 
-    void paintWidgetArt(juce::Graphics& g,const Widget& w,const String& art,float opacity,float widthChange=0.f) const {
+    void paintWidgetArt(juce::Graphics& g,const Widget& w,const String& art,float opacity) const {
         if (w.artScaleY==1.f) {
-            skin.sprite(g,art,w.artAnchor,opacity,widthChange);
+            skin.sprite(g,art,w.artAnchor,opacity);
             return;
         }
         juce::Graphics::ScopedSaveState save(g);
         g.addTransform(widgetArtTransform(w));
-        skin.sprite(g,art,w.artAnchor,opacity,widthChange);
+        skin.sprite(g,art,w.artAnchor,opacity);
     }
 
     soultrain::ButtonHighlight buttonHighlight(const Widget& w) const {
@@ -2156,7 +2234,10 @@ private:
         const auto bounds=w.buttonBounds();
         if (!g.clipRegionIntersects(bounds)) return;
         const auto highlight=buttonHighlight(w);
-        soultrain::paintStandardButton(g,bounds,highlight,opacity*(w.historyButton()?.5f:1.f));
+        if (w.setupControl)
+            soultrain::paintSetupButton(g,bounds,highlight,opacity);
+        else
+            soultrain::paintStandardButton(g,bounds,highlight,opacity*(w.historyButton()?.5f:1.f));
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(bounds.reduced(3));
         if (w.historyButton()) {
@@ -2176,9 +2257,9 @@ private:
         const auto alpha=opacity*(w.hitButton && !w.hitButton->isEnabled()?.45f:1.f);
         if (w.name==soultrain::DrumSequencer::EditName || w.name==drumVoiceEditCaption) {
             paintActionCaption(g,w,w.baseline,w.fontSize,w.fontWeight,highlight,alpha);
-        } else if (page=="Setup" && (w.name==String::fromUTF8("Choose Silver-K folder…") || w.name=="Rescan folders" ||
-                                    w.name=="Panic" || w.name=="Skins folder" || w.name=="Export template")) {
-            paintActionCaption(g,w,w.name,12.f,400,highlight,alpha);
+        } else if (w.setupControl) {
+            const bool browse=w.name==chooseDataFolderCaption;
+            paintActionCaption(g,w,browse?String("..."):w.name,browse?14.f:12.f,500,highlight,alpha);
         } else if (page=="Browser" && browserActionCaption(w.name)) {
             const auto& label=w.name==exportSysExCaption && selectedPatchIsKSPlus?exportSilverKCaption:w.name;
             paintActionCaption(g,w,label,w.fontSize,400,highlight,alpha);
@@ -2186,6 +2267,10 @@ private:
             const auto label=active(w)?String::fromUTF8("★  Favourites"):String::fromUTF8("☆  Favourites");
             paintActionCaption(g,w,label,13.f,400,highlight,alpha,juce::Justification::centredLeft);
         }
+    }
+
+    float choiceOpacity(const Widget& w) const {
+        return captionOpacity(w.bounds)*(w.hitButton && !w.hitButton->isEnabled()?.45f:1.f);
     }
 
     void paintWidget(juce::Graphics& g,const Widget& w) {
@@ -2246,15 +2331,19 @@ private:
         }
         if (w.choiceControl()) {
             const auto state=button?button->choiceState():soultrain::ChoiceState::normal;
-            if (page=="Setup" && !w.caption.isEmpty() && w.name!="Firmware")
-                text(g,w.name,w.caption,juce::Colour(0xff253c57),12.f,juce::Justification::centredLeft);
-            paintWidgetArt(g,w,artwork,opacity,w.bounds.getWidth()-w.artWidth);
-            const Rect box=w.bounds.reduced(5.f,0.f);
+            if (w.setupControl && !w.caption.isEmpty()) {
+                const auto label=w.name=="Setup model"?String("Model"):
+                    w.name=="Audio buffer profile"?String("Internal audio buffer"):w.name;
+                text(g,label,w.caption,setupInk,12.f,juce::Justification::centredLeft);
+            }
+            const auto bounds=w.buttonBounds();
+            const auto alpha=choiceOpacity(w);
+            soultrain::paintChoiceBox(g,bounds,state,alpha);
+            const Rect box=bounds.toFloat().reduced(8.f,0.f);
             auto& caption=choiceCaptions[instance(w)];
             caption.set(skin.choiceFont,menuValue(w),box.getWidth());
-            caption.draw(g,box,juce::Justification::centred,soultrain::choiceInk,opacity,
+            caption.draw(g,box,juce::Justification::centred,soultrain::choiceInk,alpha,
                          soultrain::ChoiceGlow::normal,skin.fontSmoothing());
-            soultrain::paintChoiceFrame(g,w.buttonBounds().toFloat(),state,opacity);
         } else {
             paintWidgetArt(g,w,artwork,opacity);
             if (w.name=="Show init")
@@ -2275,9 +2364,12 @@ private:
                             soultrain::ButtonHighlight state,float opacity,
                             juce::Justification align=juce::Justification::centred) const {
         const auto bounds=w.buttonBounds().reduced(3).toFloat();
-        const String shadow=state==soultrain::ButtonHighlight::pressed?soultrain::pressedButtonTextShadow:"";
+        const bool pressed=state==soultrain::ButtonHighlight::pressed;
+        const String shadow=pressed && !w.setupControl?soultrain::pressedButtonTextShadow:"";
+        const auto ink=w.setupControl?juce::Colour(0xffc5dbf6).withAlpha(
+            pressed?.55f:state==soultrain::ButtonHighlight::hover?1.f:.85f):soultrain::buttonTextColour(state);
         const auto textBounds=align==juce::Justification::centredLeft?bounds.reduced(5.f,0.f):bounds;
-        cachedText(g,instance(w)+":"+String(int(state)),label,textBounds,bounds,soultrain::buttonTextColour(state),
+        cachedText(g,instance(w)+":"+String(int(state)),label,textBounds,bounds,ink,
                    size,weight,align,shadow,false,opacity);
     }
 
@@ -2537,7 +2629,7 @@ private:
         const juce::Component::SafePointer<juce::Component> trigger(&target);
         closeParameterEntry();
         closePicker();
-        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),current,scroll,skin.choiceFont,skin.fontSmoothing(),
+        picker=std::make_unique<ChoicePicker>(anchor,std::move(labels),current,scroll,skin.font(12.f),skin.fontSmoothing(),
             [self,trigger,apply=std::move(apply)](int result) {
                 if (!self) return;
                 self->cancelNoteLearn();
@@ -2556,6 +2648,7 @@ private:
         pickerTrigger=&trigger;
         trigger.getProperties().set(soultrain::choiceMenuOpenProperty,true);
         trigger.repaint();
+        repaint(getLocalArea(&trigger,trigger.getLocalBounds()).expanded(soultrain::choiceShadowMargin));
         picker->fitToMenu();
         pickerLayer.setInterceptsMouseClicks(true,true);
         pickerLayer.addAndMakeVisible(*picker);
@@ -2573,6 +2666,7 @@ private:
         if (pickerTrigger) {
             pickerTrigger->getProperties().remove(soultrain::choiceMenuOpenProperty);
             pickerTrigger->repaint();
+            repaint(getLocalArea(pickerTrigger.getComponent(),pickerTrigger->getLocalBounds()).expanded(soultrain::choiceShadowMargin));
         }
         pickerTrigger=nullptr;
         if (wavePicker) wavePicker->setMenuOpen(false);
@@ -2832,7 +2926,7 @@ private:
             send(message({{"action","export"},{"id",selectedPatch}}));
         } else {
             static const std::map<String,String> fileActions{
-                {String::fromUTF8("Choose Silver-K folder…"),"dataFolder"},{"Rescan folders","rescanData"},
+                {chooseDataFolderCaption,"dataFolder"},{"Rescan folders","rescanData"},
                 {"Skins folder","openSkins"},{"Export template","exportSkin"},
                 {"Performance diagnostics","diagnostics"},{"Panic","panic"}};
             static const std::map<String,String> browserActions{
@@ -3353,37 +3447,80 @@ private:
         buttons.push_back(std::move(button));
     }
 
-    void compactSetup() {
-        const auto modelChoice=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Setup model";});
-        if (modelChoice!=widgets.end()) {
-            const auto row=modelChoice->bounds;
-            const auto cell=std::floor((row.getWidth()-12.f)/2.f);
-            const auto gap=row.getWidth()-2.f*cell;
-            const std::array<String,2> controls{"Setup model","Clock source"};
-            for (size_t i=0;i<controls.size();++i) {
-                const auto control=std::find_if(widgets.begin(),widgets.end(),[&](const Widget& w){return w.name==controls[i];});
-                if (control==widgets.end()) continue;
-                const auto position=row.getPosition().translated(float(i)*(cell+gap),0.f);
-                const auto delta=position-control->bounds.getPosition();
-                control->moveButton(delta);
-                control->bounds=control->bounds.withWidth(cell);
-                for (auto& caption:fixedText)
-                    if (caption.current==(i==0?String("Model"):controls[i])) caption.translate(delta);
-            }
-        }
+    void layoutSetup() {
+        fixedText.erase(std::remove_if(fixedText.begin(),fixedText.end(),[](const soultrain::Caption& run) {
+            return run.bounds.getY()>=175.f && run.bounds.getY()<910.f;
+        }),fixedText.end());
+        widgets.erase(std::remove_if(widgets.begin(),widgets.end(),[](const Widget& w) {
+            return w.name==String::fromUTF8("Data folder…") || w.name==String::fromUTF8("Wave ROM…") ||
+                   w.name==String::fromUTF8("KS Data…") || w.name==String::fromUTF8("Load skin…") ||
+                   w.name.equalsIgnoreCase("Demo song") || w.name=="Original interface";
+        }),widgets.end());
 
-        const auto sectionOffset=[](Rect area) -> juce::Point<float> {
-            if (area.getY()<175.f || area.getY()>=780.f) return {};
-            if (area.getX()>=1000.f) return {setupDataX-originalSetupDataX,0.f};
-            if (area.getX()>=520.f) return {setupSynthX-setupDataX,260.f};
-            if (area.getY()>=530.f && area.getY()<580.f) return {0.f,-160.f};
-            return {};
+        const auto find=[&](const String& name) {
+            return std::find_if(widgets.begin(),widgets.end(),[&](const Widget& w){return w.name==name;});
         };
-        for (auto& widget:widgets) {
-            if (const auto offset=sectionOffset(widget.bounds);offset!=juce::Point<float>{}) widget.moveButton(offset);
+        const auto place=[](Widget& w,int x,int y,int width) {
+            const Rect bounds{float(x),float(y),float(width),float(soultrain::setupControlHeight)};
+            w.moveButton(bounds.getPosition()-w.bounds.getPosition());
+            w.bounds=bounds;
+            w.setupControl=true;
+            if (w.choiceControl()) w.caption=bounds.withY(float(y-22)).withHeight(17.f);
+        };
+        const auto placeNamed=[&](const String& name,int x,int y,int width) {
+            if (const auto w=find(name);w!=widgets.end()) place(*w,x,y,width);
+        };
+        constexpr int half=(setupSynthWidth-setupGap)/2, right=setupSynthX+half+setupGap;
+        if (const auto firmware=find("Firmware");firmware!=widgets.end()) {
+            auto policy=*firmware;
+            policy.name=firmwareSwitchCaption;
+            place(*firmware,setupSynthX,setupFieldsY,half);
+            place(policy,right,setupFieldsY,half);
+            widgets.push_back(std::move(policy));
         }
-        for (auto& caption:fixedText) {
-            if (const auto offset=sectionOffset(caption.bounds);offset!=juce::Point<float>{}) caption.translate(offset);
+        placeNamed("Setup model",setupSynthX,setupSecondRowY,half);
+        placeNamed("Clock source",right,setupSecondRowY,half);
+        if (const auto buffer=find("Audio buffer profile");buffer!=widgets.end()) {
+            place(*buffer,setupSynthX,setupBufferY,setupSynthWidth);
+#if JUCE_WINDOWS
+            auto renderer=*buffer, smoothing=*buffer;
+            renderer.name=rendererCaption;
+            smoothing.name=fontSmoothingCaption;
+            place(renderer,setupSynthX,694,half);
+            place(smoothing,right,694,half);
+            widgets.push_back(std::move(renderer));
+            widgets.push_back(std::move(smoothing));
+#endif
+        }
+        if (const auto worker=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.twoCoreToggle();});
+            worker!=widgets.end()) {
+            worker->moveButton({float(setupSynthX)-worker->bounds.getX(),563.f-worker->bounds.getY()});
+            worker->caption={float(setupSynthX+20),563.f,float(setupSynthWidth-20),20.f};
+        }
+        placeNamed("Performance diagnostics",setupSynthX,626,168);
+        placeNamed("Panic",setupSynthX+168+setupGap,626,57);
+
+        if (const auto size=find("Interface size");size!=widgets.end()) {
+            auto skinChoice=*size;
+            skinChoice.name="Skin";
+            skinChoice.baseline="SoulTrain (Default)";
+            constexpr int sizeWidth=150;
+            place(skinChoice,setupDataX,setupFieldsY,setupDataWidth-setupGap-sizeWidth);
+            place(*size,setupDataX+setupDataWidth-sizeWidth,setupFieldsY,sizeWidth);
+            widgets.push_back(std::move(skinChoice));
+        }
+        if (const auto browse=find(String::fromUTF8("Load firmware…"));browse!=widgets.end()) {
+            browse->name=chooseDataFolderCaption;
+            place(*browse,setupPathBounds.getRight()+6,setupSecondRowY,soultrain::setupControlHeight);
+        }
+        if (const auto rescan=find("Rescan ROMs");rescan!=widgets.end()) rescan->name="Rescan folders";
+
+        const std::array<String,3> actions{"Skins folder","Export template","Rescan folders"};
+        constexpr int actionWidth=setupDataWidth-2*setupGap;
+        for (int i=0;i<int(actions.size());++i) {
+            const auto start=(i*actionWidth+1)/3;
+            const auto end=((i+1)*actionWidth+1)/3;
+            placeNamed(actions[size_t(i)],setupDataX+start+i*setupGap,setupActionsY,end-start);
         }
     }
 
@@ -3643,74 +3780,7 @@ private:
             if (sections.voices) addPanel(baseKey+"-voices");
             if (sections.arp && model=="KS") addPanel(baseKey+"-arp");
         }
-        if (page=="Setup") {
-            // The existing layout provides the original button backgrounds.
-            // The file actions and the folder guide are supplied by Setup.
-            fixedText.erase(std::remove_if(fixedText.begin(),fixedText.end(),[](const soultrain::Caption& run){
-                return (run.bounds.getX()>=1000.f && run.bounds.getY()>=290.f && run.bounds.getY()<760.f)
-                    || run.current.equalsIgnoreCase("Demo song") || run.current=="Panic" || run.current=="Interface size";
-            }),fixedText.end());
-            widgets.erase(std::remove_if(widgets.begin(),widgets.end(),[](const Widget& w){
-                return w.name==String::fromUTF8("Data folder…") || w.name==String::fromUTF8("Wave ROM…")
-                    || w.name==String::fromUTF8("KS Data…") || w.name==String::fromUTF8("Load skin…")
-                    || w.name.equalsIgnoreCase("Demo song") || w.name=="Original interface";
-            }),widgets.end());
-            for(auto& w:widgets){
-                if(w.name==String::fromUTF8("Load firmware…")){
-                    w.name=String::fromUTF8("Choose Silver-K folder…");
-                    w.bounds=w.bounds.withPosition(1012.f,348.f).withWidth(166.f);
-                }else if(w.name=="Rescan ROMs"){
-                    w.name="Rescan folders";
-                    w.bounds=w.bounds.withPosition(1186.f,348.f);
-                }else if(w.name=="Skins folder")w.bounds=w.bounds.withPosition(1012.f,571.f);
-                else if(w.name=="Export template")w.bounds=w.bounds.withPosition(1116.f,571.f);
-                else if(w.name=="Panic")w.bounds=w.bounds.withX(716.f);
-                else continue;
-                w.artAnchor=w.bounds.getPosition();
-            }
-            const auto firmware=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Firmware";});
-            if (firmware!=widgets.end()) {
-                constexpr float policyWidth=165.f, gap=14.f;
-                auto selection=*firmware;
-                selection.name=firmwareSwitchCaption;
-                selection.bounds=firmware->bounds.withLeft(firmware->bounds.getRight()-policyWidth);
-                selection.caption=selection.bounds.withY(selection.bounds.getY()-25.f).withHeight(19.f);
-                selection.artAnchor=selection.bounds.getPosition();
-                firmware->bounds=firmware->bounds.withTrimmedRight(policyWidth+gap);
-                widgets.push_back(std::move(selection));
-            }
-            const auto size=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Interface size";});
-            if(size!=widgets.end()){
-                constexpr float sizeWidth=144.f, gap=14.f;
-                const auto row=size->bounds;
-                auto selection=*size;
-                selection.name="Skin";
-                selection.baseline="SoulTrain (Default)";
-                selection.bounds=row.withTrimmedRight(sizeWidth+gap);
-                size->bounds=row.withLeft(row.getRight()-sizeWidth);
-                for(auto* choice:{&selection,&*size}){
-                    choice->caption=choice->bounds.withY(row.getY()-25.f).withHeight(19.f);
-                    choice->artAnchor=choice->bounds.getPosition();
-                }
-                widgets.push_back(std::move(selection));
-            }
-            compactSetup();
-#if JUCE_WINDOWS
-            const auto buffer=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Audio buffer profile";});
-            if (buffer!=widgets.end()) {
-                auto renderer=*buffer;
-                renderer.name=rendererCaption;
-                renderer.bounds=renderer.bounds.withPosition(setupSynthX,735.f).withWidth(200.f);
-                renderer.caption=renderer.bounds.withY(712.f).withHeight(19.f);
-                renderer.artAnchor=renderer.bounds.getPosition();
-                auto smoothing=renderer;
-                smoothing.name=fontSmoothingCaption;
-                smoothing.moveButton({renderer.bounds.getWidth()+14.f,0.f});
-                widgets.push_back(std::move(renderer));
-                widgets.push_back(std::move(smoothing));
-            }
-#endif
-        }
+        if (page=="Setup") layoutSetup();
         if (page=="Perf") layoutPerformanceNavigation();
         const auto trigger=rectangle(regions["firmwareTrigger"]["rect"]);
         const auto hasFooter=std::any_of(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Select firmware";});
@@ -3817,7 +3887,7 @@ private:
         choiceGroups.clear();
         std::map<String,int> groupIndices;
         for (auto& w:widgets) {
-            if (w.standardButton() || w.gear()) {
+            if ((w.standardButton() || w.gear()) && !w.setupControl) {
                 auto shadow=skin.buttonShadow(w.buttonBounds());
                 if (shadow.image.isValid()) buttonShadows.emplace_back(&w,std::move(shadow));
             }
@@ -3825,7 +3895,7 @@ private:
                 w.paintBounds=faderBounds(w);
                 if (page=="Perf" && w.part)
                     w.paintBounds=w.paintBounds.getUnion(faderReadout(w).getSmallestIntegerContainer());
-            } else if (usesEffects()) w.paintBounds=mainWidgetPaintBounds(w);
+            } else if (usesEffects() || w.choiceControl()) w.paintBounds=mainWidgetPaintBounds(w);
             if (w.waveRect.isEmpty() && !w.picker() && !w.dial() && !w.range() && !w.bounds.isEmpty()) {
                 const auto key=choiceGroupKey(w);
                 if (key.isNotEmpty()) {

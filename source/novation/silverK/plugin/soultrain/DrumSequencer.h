@@ -74,6 +74,7 @@ private:
     std::unique_ptr<StepValue> stepValue_;
     std::unique_ptr<Playhead> playhead_;
     std::vector<ControlShadow> buttonShadows_;
+    std::vector<Choice*> menuChoices_;
     juce::String error_;
     silverK::Processor::DrumPlayhead playback_;
     uint8_t editingPattern_=0;

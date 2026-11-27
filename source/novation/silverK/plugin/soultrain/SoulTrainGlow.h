@@ -41,6 +41,40 @@ struct ControlShadow {
     }
 };
 
+inline std::vector<float> blurredRectCoverage(int size,float sigma,int margin=0,float offset=0.f)
+{
+    // Coverage of a rectangular edge convolved with a Gaussian at 2x.
+    std::vector<float> coverage(size_t(size+2*margin),0.f);
+    const auto span=float(size)*.5f;
+    const auto divisor=sigma*std::sqrt(2.f);
+    for (int i=0;i<int(coverage.size());++i) {
+        const auto sample=(float(i-margin)+.5f)*.5f-offset;
+        coverage[size_t(i)]=.5f*(std::erf(sample/divisor)+std::erf((span-sample)/divisor));
+    }
+    return coverage;
+}
+
+inline ControlShadow rectangularShadow(juce::Rectangle<int> body,int blur,int offsetY,bool inset=false)
+{
+    // CSS box-shadow uses a deviation of half the blur radius.
+    const auto margin=inset?0:(3*blur+1)/2+std::abs(offsetY);
+    const auto area=body.expanded(margin);
+    const auto xCoverage=blurredRectCoverage(body.getWidth()*2,float(blur)*.5f,margin*2);
+    const auto yCoverage=blurredRectCoverage(body.getHeight()*2,float(blur)*.5f,margin*2,float(offsetY));
+    juce::Image mask(juce::Image::SingleChannel,area.getWidth()*2,area.getHeight()*2,false);
+    juce::Image::BitmapData pixels(mask,juce::Image::BitmapData::writeOnly);
+    const auto interior=body.translated(-area.getX(),-area.getY())*2;
+    for (int y=0;y<pixels.height;++y) {
+        auto* row=pixels.getLinePointer(y);
+        for (int x=0;x<pixels.width;++x) {
+            const auto alpha=xCoverage[size_t(x)]*yCoverage[size_t(y)];
+            const auto visible=inset?1.f-alpha:interior.contains(x,y)?0.f:alpha;
+            row[x]=juce::uint8(juce::roundToInt(255.f*visible));
+        }
+    }
+    return {std::move(mask),area.toFloat(),area,body};
+}
+
 class SharpGlyphMask {
 public:
     template<class BuildOutline>

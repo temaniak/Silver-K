@@ -59,8 +59,6 @@ WaveIndicator::Artwork WaveIndicator::Artwork::load(const juce::File& directory,
     if (art.width<=0 || art.height<=0 || art.pixelScale<=0 || art.face.isEmpty()
         || !entries)
         throw std::runtime_error("Incomplete SoulTrain oscillator artwork");
-    art.frame=readLayer(directory,json["frame"]);
-    art.shadow=ControlShadow::rounded(art.face,2.f,5,{0,3},juce::Colour(0x76000000));
     for (const auto& item:*entries)
         art.glyphs.push_back({int(item["raw"]),readLayer(directory,item),float(item["advance"])});
     for (const auto* model:{"K","KS"})
@@ -213,14 +211,20 @@ void WaveIndicator::paint(juce::Graphics& g)
 {
     juce::Graphics::ScopedSaveState save(g);
     g.addTransform(transform());
-    art.shadow.paint(g);
-    drawLayer(g,art.frame);
-    const auto state=choiceState(isEnabled(),menuOpen || (trigger->isDown() && trigger->isMouseButtonDown()),
-                                 isMouseOver(true) || keyboardFocus);
+    const auto state=choiceState(isEnabled(),menuOpen,isMouseOver(true));
+    const auto bounds=art.face.toNearestIntEdges();
+    const auto opacity=isEnabled()?1.f:.45f;
+    paintChoiceShadow(g,bounds,state,opacity);
+    paintChoiceBox(g,bounds,state,opacity);
     if (glyph) drawLayer(g,glyph->art);
     choices[selected].caption.draw(g,captionBounds(art,glyph),juce::Justification::centredLeft,
-                                   choiceInk,1.f,ChoiceGlow::normal,smoothFont);
-    paintChoiceFrame(g,art.face,state);
+                                   choiceInk,opacity,ChoiceGlow::normal,smoothFont);
+    juce::Path arrows;
+    const auto up=art.arrows[0].getCentre(), down=art.arrows[1].getCentre();
+    arrows.addTriangle(up.x-6.f,up.y+3.5f,up.x+6.f,up.y+3.5f,up.x,up.y-3.5f);
+    arrows.addTriangle(down.x-6.f,down.y-3.5f,down.x+6.f,down.y-3.5f,down.x,down.y+3.5f);
+    g.setColour(juce::Colour(0xff536377).withMultipliedAlpha(opacity));
+    g.fillPath(arrows);
 }
 
 void WaveIndicator::resized()
@@ -234,12 +238,6 @@ void WaveIndicator::resized()
 bool WaveIndicator::hitTest(int x,int y)
 {
     return art.face.contains(juce::Point<float>(float(x),float(y)).transformedBy(transform().inverted()));
-}
-
-void WaveIndicator::focusOfChildComponentChanged(FocusChangeType cause)
-{
-    keyboardFocus=cause==focusChangedByTabKey && hasKeyboardFocus(true);
-    repaint();
 }
 
 void WaveIndicator::mouseEnter(const juce::MouseEvent&) {repaint();}

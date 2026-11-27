@@ -42,8 +42,6 @@ public:
         std::array<juce::Rectangle<float>,2> arrows;
         juce::Point<float> label;
         float lineHeight = 20.f;
-        Layer frame;
-        ControlShadow shadow;
         std::vector<Glyph> glyphs;
         std::map<juce::String,Choices> models;
     };
@@ -64,7 +62,6 @@ public:
     void paint(juce::Graphics&) override;
     void resized() override;
     bool hitTest(int, int) override;
-    void focusOfChildComponentChanged(FocusChangeType) override;
     void mouseEnter(const juce::MouseEvent&) override;
     void mouseExit(const juce::MouseEvent&) override;
 
@@ -84,7 +81,7 @@ private:
     size_t selected = 0;
     std::unique_ptr<Input> trigger, previous, next;
     const Glyph* glyph = nullptr;
-    bool menuOpen = false, keyboardFocus = false;
+    bool menuOpen = false;
     juce::String typeahead;
     uint32_t lastTyped = 0;
 };

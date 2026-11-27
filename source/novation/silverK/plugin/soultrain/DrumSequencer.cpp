@@ -106,6 +106,12 @@ public:
         repaint();
     }
 
+    bool isMenu() const { return style_==Style::Menu; }
+
+    void paintMenuShadow(juce::Graphics& g) const {
+        paintChoiceShadow(g,getBounds(),menuState(isOver()),isEnabled()?1.f:.45f);
+    }
+
     void paintButton(juce::Graphics& g,bool hover,bool down) override {
         const auto bounds=getLocalBounds().toFloat();
         juce::Graphics::ScopedSaveState restore(g);
@@ -113,10 +119,8 @@ public:
         const bool selected=getToggleState();
         const bool focused=hasKeyboardFocus(false);
         const auto highlight=isEnabled()?buttonHighlightFor(selected,hover || focused,down):ButtonHighlight::none;
-        const auto state=choiceState(isEnabled(),down || bool(getProperties()[choiceMenuOpenProperty]),hover || keyboardFocus_);
-        if(style_==Style::Menu) {
-            fill(g,bounds,Colour(0xff183248),Colour(0xff223b50));
-            paintChoiceFrame(g,bounds,state,opacity);
+        if(isMenu()) {
+            paintChoiceBox(g,getLocalBounds(),menuState(hover),opacity);
         } else {
             paintStandardButton(g,getLocalBounds(),highlight,opacity);
             g.reduceClipRegion(getLocalBounds().reduced(3));
@@ -153,13 +157,8 @@ public:
     }
 
 private:
-    void focusGained(FocusChangeType cause) override {
-        keyboardFocus_=cause==focusChangedByTabKey;
-        juce::Button::focusGained(cause);
-    }
-    void focusLost(FocusChangeType cause) override {
-        keyboardFocus_=false;
-        juce::Button::focusLost(cause);
+    ChoiceState menuState(bool hover) const {
+        return choiceState(isEnabled(),bool(getProperties()[choiceMenuOpenProperty]),hover);
     }
 
     const SkinArt& skin_;
@@ -168,7 +167,7 @@ private:
     std::unique_ptr<Caption> labelGlow_;
     ChoiceCaption menuCaption_,noteCaption_;
     int note_=-1;
-    bool playing_=false,keyboardFocus_=false;
+    bool playing_=false;
 };
 
 class DrumSequencer::Playhead final : public juce::Component {
@@ -429,9 +428,12 @@ DrumSequencer::DrumSequencer(Processor& processor,const SkinArt& skin,Menu menu,
     addAndMakeVisible(*stepValue_);
     playhead_=std::make_unique<Playhead>();
     addChildComponent(*playhead_);
-    for (auto* child:getChildren())
-        if (dynamic_cast<Choice*>(child) || dynamic_cast<Pad*>(child))
+    for (auto* child:getChildren()) {
+        auto* choice=dynamic_cast<Choice*>(child);
+        if (choice && choice->isMenu()) menuChoices_.push_back(choice);
+        else if (choice || dynamic_cast<Pad*>(child))
             buttonShadows_.push_back(skin_.buttonShadow(child->getBounds()));
+    }
     refreshPattern();
     refreshPlayback();
 }
@@ -450,6 +452,7 @@ void DrumSequencer::paint(juce::Graphics& g) {
     const auto shadowClip=g.getClipBounds();
     for (const auto& shadow:buttonShadows_)
         if (shadow.visibleIn(shadowClip)) shadow.paint(g);
+    for (const auto* choice:menuChoices_) choice->paintMenuShadow(g);
     g.setColour(Colour(0xff8fa6ba));g.drawRect(frame,2);
     g.setColour(Colour(0xff63798e));
     g.drawHorizontalLine(header.getBottom(),float(frame.getX()+2),float(frame.getRight()-2));

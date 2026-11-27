@@ -57,18 +57,6 @@ inline void hover(juce::Graphics& g,juce::Rectangle<float> bounds,float opacity)
     g.drawRect(frame,2.f);
 }
 
-inline std::vector<float> blurredCoverage(int pixels,float sigma)
-{
-    std::vector<float> coverage(size_t(pixels),0.f);
-    const auto span=float(pixels)*.5f;
-    const auto divisor=sigma*std::sqrt(2.f);
-    for (int i=0;i<pixels;++i) {
-        const auto sample=(float(i)+.5f)*.5f;
-        coverage[size_t(i)]=.5f*(std::erf(sample/divisor)+std::erf((span-sample)/divisor));
-    }
-    return coverage;
-}
-
 inline const juce::Image& innerShadow(juce::Rectangle<float> face,bool upper)
 {
     const auto width=juce::roundToInt(face.getWidth()*2.f);
@@ -81,8 +69,8 @@ inline const juce::Image& innerShadow(juce::Rectangle<float> face,bool upper)
     // Gaussian source-alpha masks from SmallButton 107:5179 and MenuButton 1:618.
     const auto narrow=upper?2.1f:1.55f;
     const auto wide=upper?3.55f:2.3f;
-    const auto x1=blurredCoverage(width,narrow), y1=blurredCoverage(height,narrow);
-    const auto x2=blurredCoverage(width,wide), y2=blurredCoverage(height,wide);
+    const auto x1=blurredRectCoverage(width,narrow), y1=blurredRectCoverage(height,narrow);
+    const auto x2=blurredRectCoverage(width,wide), y2=blurredRectCoverage(height,wide);
     juce::Image mask(juce::Image::SingleChannel,width,height,false);
     juce::Image::BitmapData pixels(mask,juce::Image::BitmapData::writeOnly);
     for (int y=0;y<height;++y) {
@@ -168,6 +156,27 @@ inline void paintStandardButton(juce::Graphics& g,juce::Rectangle<int> bounds,Bu
     g.setOpacity(opacity);
     g.drawImage(face,inner.toFloat());
     g.setColour(juce::Colours::black.withAlpha(.38f*opacity));
+    g.drawRect(bounds.toFloat(),1.f);
+}
+
+inline void paintSetupButton(juce::Graphics& g,juce::Rectangle<int> bounds,ButtonHighlight state,float opacity)
+{
+    const auto frame=bounds.toFloat().reduced(1.f);
+    const auto face=frame.reduced(2.f);
+    const bool hover=state==ButtonHighlight::hover,pressed=state==ButtonHighlight::pressed;
+    const auto colour=[opacity](juce::uint32 argb){return juce::Colour(argb).withMultipliedAlpha(opacity);};
+    const auto frameTop=colour(pressed?0xff657587:hover?0xff98a9bd:0xff657c93);
+    const auto frameBottom=colour(pressed?0xff35404d:hover?0xff4b525e:0xff3e4d60);
+    juce::ColourGradient border(frameTop,frame.getTopLeft(),frameBottom,frame.getBottomLeft(),false);
+    if (!hover && !pressed) border.addColour(.55,frameBottom);
+    g.setGradientFill(border);
+    g.drawRect(frame,2.f);
+    const auto top=colour(pressed?0xff1b2229:hover?0xff3b444f:0xff344456);
+    const auto bottom=colour(pressed?0xff1e252e:hover?0xff29323d:0xff1a2939);
+    g.setGradientFill({top,face.getTopLeft(),bottom,face.getBottomLeft(),false});
+    g.fillRect(face);
+    paintFieldShadow(g,face.toNearestIntEdges(),colour(0x3306121e),true);
+    g.setColour(colour(0x4d000000));
     g.drawRect(bounds.toFloat(),1.f);
 }
 

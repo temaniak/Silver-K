@@ -2,66 +2,61 @@
 
 #include "../silverProcessor.h"
 #include "SkinArt.h"
+#include <functional>
 
 namespace soultrain {
 
 class OutputGainPanel final : public juce::Component {
     using Settings = silverK::Processor::OutputGain;
+    static constexpr SoulTrainKnob::Range gainRange{Settings::MinimumDb,Settings::MaximumDb,0,0};
 
 public:
-    OutputGainPanel(silverK::Processor& processor, SkinArt& skin)
-        : processor(processor), skin(skin), look(skin) {
+    using OpenPresetMenu = std::function<void(juce::Component&,juce::StringArray,int,std::function<void(int)>)>;
+
+    OutputGainPanel(silverK::Processor& processor,SkinArt& skin,OpenPresetMenu open)
+        : processor(processor),skin(skin),
+          knobs{{{skin.knob,gainRange,"K-Station Gain"},{skin.knob,gainRange,"KS Gain"}}},
+          match(skin),preset(skin) {
         setComponentID("firmwareOutputGain");
         setInterceptsMouseClicks(false,true);
-        setLookAndFeel(&look);
-
-        for (size_t i=0;i<sliders.size();++i) {
-            auto& slider=sliders[i];
-            slider.setName(i==0?"K-Station":"KS");
-            slider.setComponentID(i==0?"kOutputGain":"ksOutputGain");
-            slider.setSliderStyle(juce::Slider::LinearHorizontal);
-            slider.setTextBoxStyle(juce::Slider::NoTextBox,false,0,0);
-            slider.setRange(Settings::MinimumDb,Settings::MaximumDb,1);
-            slider.setDoubleClickReturnValue(true,0);
-            slider.textFromValueFunction=[](double value){return decibels(juce::roundToInt(value));};
-            slider.onValueChange=[this,i]{
-                auto next=this->processor.outputGain();
-                if (!next.match) {
-                    next.manualDb[i]=int8_t(sliders[i].getValue());
-                    this->processor.setOutputGain(next);
+        for (size_t i=0;i<knobs.size();++i) {
+            auto& knob=knobs[i];
+            knob.setComponentID(i==0?"kOutputGain":"ksOutputGain");
+            knob.onValueChange=[this,i]{
+                auto settings=this->processor.outputGain();
+                if (!settings.match) {
+                    settings.manualDb[i]=int8_t(knobs[i].getValue());
+                    this->processor.setOutputGain(settings);
                 }
                 refresh();
             };
-            addAndMakeVisible(slider);
+            addAndMakeVisible(knob);
         }
 
         match.setComponentID("matchFirmwareGain");
         match.onClick=[this]{
-            auto next=this->processor.outputGain();
-            next.match=match.getToggleState();
-            this->processor.setOutputGain(next);
+            auto settings=this->processor.outputGain();
+            settings.match=match.getToggleState();
+            this->processor.setOutputGain(settings);
             refresh();
         };
         addAndMakeVisible(match);
 
-        for (size_t i=0;i<choices.size();++i) {
-            auto& choice=choices[i];
-            choice.setButtonText(juce::String::fromUTF8(i==0?"K −12 dB / KS 0 dB":"K −6 dB / KS +6 dB"));
-            choice.setComponentID(i==0?"gainBalanceKSReference":"gainBalanceCentered");
-            choice.onClick=[this,i]{
-                auto next=this->processor.outputGain();
-                if (next.match) {
-                    next.balance=Settings::Balance(i);
-                    this->processor.setOutputGain(next);
-                }
+        preset.setComponentID("firmwareGainPreset");
+        preset.setTitle("Loudness match preset");
+        preset.onClick=[this,open=std::move(open)]{
+            if (!preset.isEnabled()) return;
+            open(preset,presetLabels(),int(this->processor.outputGain().balance),[this](int row){
+                auto settings=this->processor.outputGain();
+                if (!settings.match || !juce::isPositiveAndBelow(row,2)) return;
+                settings.balance=Settings::Balance(row);
+                this->processor.setOutputGain(settings);
                 refresh();
-            };
-            addAndMakeVisible(choice);
-        }
+            });
+        };
+        addAndMakeVisible(preset);
         refresh();
     }
-
-    ~OutputGainPanel() override { setLookAndFeel(nullptr); }
 
     Settings displayedSettings() const { return displayed.value_or(Settings{}); }
 
@@ -70,136 +65,109 @@ public:
         if (displayed && *displayed==next) return;
         const auto previous=displayedSettings();
         displayed=next;
-        for (size_t i=0;i<sliders.size();++i) {
+        for (size_t i=0;i<knobs.size();++i) {
             const auto db=next.effectiveDb(i==0);
-            sliders[i].setEnabled(!next.match);
-            sliders[i].setValue(db,juce::dontSendNotification);
+            knobs[i].setEnabled(!next.match);
+            knobs[i].setAlpha(next.match?.7f:1.f);
+            knobs[i].setValue(db,juce::dontSendNotification);
             if (db!=previous.effectiveDb(i==0)) repaint(readoutBounds(i));
         }
         match.setToggleState(next.match,juce::dontSendNotification);
-        for (size_t i=0;i<choices.size();++i) {
-            choices[i].setEnabled(next.match);
-            choices[i].setToggleState(next.match && Settings::Balance(i)==next.balance,juce::dontSendNotification);
-        }
+        preset.setEnabled(next.match);
+        preset.setButtonText(presetLabels()[int(next.balance)]);
+        if (next.match!=previous.match)
+            repaint(preset.getBounds().expanded(choiceShadowMargin));
     }
 
     void resized() override {
-        sliders[0].setBounds(0,81,getWidth(),30);
-        sliders[1].setBounds(0,164,getWidth(),30);
-        match.setBounds(0,242,getWidth(),27);
-        const auto half=(getWidth()-2)/2;
-        choices[0].setBounds(0,281,half,36);
-        choices[1].setBounds(half+2,281,getWidth()-half-2,36);
+        for (size_t i=0;i<knobs.size();++i)
+            knobs[i].setBounds(knobColumnX(i)-6,32,96,96);
+        match.setBounds(0,169,166,44);
+        preset.setBounds(16,209,170,setupControlHeight);
     }
 
     void paint(juce::Graphics& g) override {
-        const auto caption=[&](const juce::String& value,juce::Rectangle<float> bounds,
-                               float size,int weight,juce::Colour ink,juce::Justification alignment){
-            g.setFont(skin.font(size,weight));
-            g.setColour(ink);
-            controlText(g,value,bounds,alignment,skin.fontSmoothing());
-        };
-        const juce::Colour ink(0xff101011), scaleInk(0xff445367);
-        caption("Output Gain",{0,0,float(getWidth()),24},18,600,ink,juce::Justification::centredLeft);
+        g.setColour(ink);
+        g.setFont(skin.font(18.f,700));
+        controlText(g,"Output Gain",{4.f,0.f,float(getWidth()-4),24.f},
+                    juce::Justification::centredLeft,skin.fontSmoothing());
+        g.setFont(skin.font(12.f));
         const auto settings=displayedSettings();
-        for (size_t i=0;i<sliders.size();++i) {
-            const auto area=readoutBounds(i);
-            caption(i==0?"K-Station":"KS",{0,float(area.getY()),float(area.getX()),float(area.getHeight())},
-                    14,500,ink,juce::Justification::centredLeft);
-            if (!g.clipRegionIntersects(area)) continue;
-            g.setGradientFill({juce::Colour(0xff142438),area.getTopLeft().toFloat(),
-                               juce::Colour(0xff26394d),area.getBottomRight().toFloat(),false});
-            g.fillRect(area);
-            paintChoiceFrame(g,area.toFloat().reduced(1.f),ChoiceState::normal);
-            caption(decibels(settings.effectiveDb(i==0)),area.toFloat(),14,600,choiceInk,juce::Justification::centred);
+        for (size_t i=0;i<knobs.size();++i) {
+            const auto bounds=readoutBounds(i);
+            controlText(g,i==0?"k-station gain":"ks gain",bounds.withY(122).withHeight(16).toFloat(),
+                        juce::Justification::centred,skin.fontSmoothing());
+            controlText(g,decibels(settings.effectiveDb(i==0)),bounds.toFloat(),
+                        juce::Justification::centred,skin.fontSmoothing());
         }
-        const juce::Rectangle<float> scale{0,196,float(getWidth()),17};
-        caption(decibels(Settings::MinimumDb),scale,12,400,scaleInk,juce::Justification::centredLeft);
-        caption("0",scale,12,400,scaleInk,juce::Justification::centred);
-        caption(decibels(Settings::MaximumDb),scale,12,400,scaleInk,juce::Justification::centredRight);
-        g.setColour(juce::Colour(0x397a8194));
-        g.fillRect(0,229,getWidth(),1);
+        paintChoiceShadow(g,preset.getBounds(),preset.state(preset.isOver()),preset.opacity());
     }
 
 private:
+    static inline const juce::Colour ink{0xff101011};
+
+    static const juce::StringArray& presetLabels() {
+        static const juce::StringArray labels{juce::String::fromUTF8("K −12 dB / KS 0 dB"),
+                                              juce::String::fromUTF8("K −6 dB / KS +6 dB")};
+        return labels;
+    }
+
     static juce::String decibels(int value) {
         return (value<0?juce::String::fromUTF8("−"):value>0?juce::String("+"):juce::String{})+
                juce::String(std::abs(value))+" dB";
     }
 
-    juce::Rectangle<int> readoutBounds(size_t i) const { return {getWidth()-75,43+83*int(i),75,32}; }
+    static int knobColumnX(size_t i) { return 4+84*int(i); }
+    static juce::Rectangle<int> readoutBounds(size_t i) { return {knobColumnX(i),140,84,20}; }
 
-    class Look final : public juce::LookAndFeel_V4 {
+    class MatchButton final : public juce::ToggleButton {
     public:
-        explicit Look(SkinArt& skin) : skin(skin) {}
+        explicit MatchButton(SkinArt& skin) : juce::ToggleButton("Match K / KS loudness"),skin(skin) {}
 
-        int getSliderThumbRadius(juce::Slider&) override { return 9; }
-
-        void drawLinearSlider(juce::Graphics& g,int x,int y,int width,int height,float position,
-                              float,float,juce::Slider::SliderStyle,juce::Slider& slider) override {
-            const float intensity=slider.isEnabled()?1.f:.52f;
-            const auto track=juce::Rectangle<float>{float(x),float(y)+float(height)*.5f-4.f,float(width),8.f};
-            g.setColour(juce::Colour(0xff26384d).withAlpha(intensity));
-            g.fillRect(track);
-            g.setColour(juce::Colour(0xff536982).withAlpha(intensity));
-            g.drawRect(track,1.f);
-            g.setColour(juce::Colour(0xff566780).withAlpha(.65f*intensity));
-            g.fillRect(track.getCentreX(),track.getBottom()+3.f,1.f,4.f);
-
-            const juce::Rectangle<float> grip{position-8.f,track.getCentreY()-10.f,16.f,20.f};
-            g.setColour(juce::Colour(0x58243043).withMultipliedAlpha(intensity));
-            g.fillRect(grip.translated(2.f,2.f));
-            g.setGradientFill({juce::Colour(0xffaabacc).withAlpha(intensity),grip.getTopLeft(),
-                               juce::Colour(0xff687c94).withAlpha(intensity),grip.getBottomRight(),false});
-            g.fillRect(grip);
-            g.setColour(juce::Colour(0xff43566e).withAlpha(intensity));
-            g.drawRect(grip,1.f);
-        }
-
-        void drawToggleButton(juce::Graphics& g,juce::ToggleButton& button,bool hovered,bool pressed) override {
-            const juce::Rectangle<float> box{1.f,(float(button.getHeight())-17.f)*.5f,17.f,17.f};
-            g.setColour(juce::Colour(0xff23374e));
-            g.fillRect(box);
-            paintChoiceFrame(g,box,choiceState(button.isEnabled(),pressed,hovered),1.f,1.f);
-            if (button.getToggleState()) {
-                juce::Path check;
-                check.startNewSubPath(box.getX()+4.f,box.getCentreY());
-                check.lineTo(box.getX()+7.f,box.getCentreY()+3.f);
-                check.lineTo(box.getX()+13.f,box.getCentreY()-4.f);
-                g.setColour(choiceInk);
-                g.strokePath(check,juce::PathStrokeType(1.7f));
-            }
-            g.setFont(skin.font(14.f,500));
-            g.setColour(juce::Colour(0xff101011));
-            controlText(g,button.getButtonText(),button.getLocalBounds().toFloat().withTrimmedLeft(26.f),
+        void paintButton(juce::Graphics& g,bool,bool) override {
+            skin.paintIndicator(g,{16.f,16.f,12.f,12.f},getToggleState(),false,1.f);
+            g.setColour(ink);
+            g.setFont(skin.font(12.f,500));
+            controlText(g,getButtonText(),getLocalBounds().toFloat().withTrimmedLeft(35.f),
                         juce::Justification::centredLeft,skin.fontSmoothing());
         }
 
-        void drawButtonBackground(juce::Graphics& g,juce::Button& button,const juce::Colour&,
-                                  bool hovered,bool pressed) override {
-            paintStandardButton(g,button.getLocalBounds(),highlight(button,hovered,pressed),button.isEnabled()?1.f:.48f);
-        }
-
-        void drawButtonText(juce::Graphics& g,juce::TextButton& button,bool hovered,bool pressed) override {
-            g.setFont(skin.font(13.5f,500));
-            g.setColour(buttonTextColour(highlight(button,hovered,pressed)).withMultipliedAlpha(button.isEnabled()?1.f:.63f));
-            controlText(g,button.getButtonText(),button.getLocalBounds().toFloat(),
-                        juce::Justification::centred,skin.fontSmoothing());
+        bool hitTest(int x,int y) override {
+            return getLocalBounds().withTrimmedLeft(16).reduced(0,12).contains(x,y);
         }
 
     private:
-        static ButtonHighlight highlight(juce::Button& button,bool hovered,bool pressed) {
-            return button.isEnabled()?buttonHighlightFor(button.getToggleState(),hovered,pressed):ButtonHighlight::none;
-        }
         SkinArt& skin;
+    };
+
+    class PresetButton final : public juce::Button {
+    public:
+        explicit PresetButton(SkinArt& skin) : juce::Button("Loudness match preset"),skin(skin) {}
+
+        ChoiceState state(bool hover) const {
+            return choiceState(isEnabled(),bool(getProperties()[choiceMenuOpenProperty]),hover);
+        }
+        float opacity() const { return isEnabled()?1.f:.75f; }
+
+        void paintButton(juce::Graphics& g,bool hover,bool) override {
+            const auto bounds=getLocalBounds();
+            paintChoiceBox(g,bounds,state(hover),opacity());
+            const auto textBounds=bounds.toFloat().reduced(8.f,0.f);
+            caption.set(skin.font(11.f),getButtonText(),textBounds.getWidth());
+            caption.draw(g,textBounds,juce::Justification::centred,choiceInk,opacity(),
+                         ChoiceGlow::normal,skin.fontSmoothing());
+        }
+
+    private:
+        SkinArt& skin;
+        ChoiceCaption caption;
     };
 
     silverK::Processor& processor;
     SkinArt& skin;
-    Look look;
-    std::array<juce::Slider,2> sliders;
-    juce::ToggleButton match{"Match K / KS loudness"};
-    std::array<juce::TextButton,2> choices;
+    std::array<SoulTrainKnob,2> knobs;
+    MatchButton match;
+    PresetButton preset;
     std::optional<Settings> displayed;
 };
 

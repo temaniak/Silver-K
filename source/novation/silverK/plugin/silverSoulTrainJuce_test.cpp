@@ -115,7 +115,8 @@ void checkChoiceFrameStates(SoulTrainJuce& ui,juce::Component& trigger,const juc
     auto* button=dynamic_cast<juce::Button*>(&trigger);
     require(button && button->onClick,"Find the Clock source menu control");
     const auto bounds=ui.getLocalArea(button,button->getLocalBounds());
-    const auto capture=[&]{return ui.createComponentSnapshot(bounds);};
+    const auto capture=[&]{return ui.createComponentSnapshot(bounds.expanded(4));};
+    const auto face=[](const juce::Image& image){return image.getClippedImage(image.getBounds().reduced(4));};
     const auto top=[](const juce::Image& image){return image.getPixelAt(image.getWidth()/2,1);};
     const auto distance=[](juce::Colour a,juce::Colour b){
         return std::max({std::abs(int(a.getRed())-b.getRed()),std::abs(int(a.getGreen())-b.getGreen()),
@@ -123,44 +124,56 @@ void checkChoiceFrameStates(SoulTrainJuce& ui,juce::Component& trigger,const juc
     };
     button->giveAwayKeyboardFocus();
     button->setState(juce::Button::buttonNormal);
-    const auto idle=capture();
+    const auto idleWithShadow=capture();
+    const auto idle=face(idleWithShadow);
     const auto bottom=idle.getPixelAt(1,idle.getHeight()*3/4);
-    require(distance(bottom,juce::Colour(0xff3e4d60))<=3 && top(idle).getRed()>bottom.getRed()+24,
-            "Use the supplied SVG colours and gradient in the resting choice frame");
+    require(distance(bottom,juce::Colour(0xff3e4d60))<=2 && distance(top(idle),juce::Colour(0xff657c93))<=3,
+            "Use the supplied gradient inside the separate black frame");
     button->setState(juce::Button::buttonOver);
-    const auto hover=capture();
-    require(distance(top(hover),top(idle).interpolatedWith(juce::Colours::white,.15f))<=3,
-            "Blend 15% white into the hovered choice frame");
+    const auto hover=face(capture());
+    require(distance(top(hover),juce::Colour(0xff7c90a3))<=3 &&
+            distance(hover.getPixelAt(1,hover.getHeight()*3/4),juce::Colour(0xff5b6878))<=2,
+            "Apply the reference hover gradient");
 
     button->setState(juce::Button::buttonDown);
-    const auto pressed=capture();
-    require(distance(top(pressed),juce::Colour(0xff92a8bf))<=4 &&
-            top(pressed).getRed()>top(hover).getRed()+12,"Use the lighter open reference on mouse-down");
-    for (auto y=5;y<idle.getHeight()-5;++y)
-        for (auto x=5;x<idle.getWidth()-5;++x)
-            require(distance(pressed.getPixelAt(x,y),idle.getPixelAt(x,y))<=2,
-                    "Keep the caption and its glow steady on mouse-down");
+    const auto pressed=face(capture());
+    require(distance(top(pressed),soultrain::choiceOpenBorder)>5,"Only a visible menu activates the open frame");
+    for (int y=3;y<idle.getHeight()-3;++y)
+        for (int x=3;x<idle.getWidth()-3;++x)
+            require(hover.getPixelAt(x,y)==idle.getPixelAt(x,y) && pressed.getPixelAt(x,y)==idle.getPixelAt(x,y),
+                    "Restrict hover and mouse-down changes to the state border");
+
+    button->getProperties().set(soultrain::choiceMenuOpenProperty,true);
+    const auto unshadowed=capture();
+    button->getProperties().remove(soultrain::choiceMenuOpenProperty);
+    const auto offset=idleWithShadow.getBounds().getCentreX();
+    const auto below=idleWithShadow.getHeight()-3;
+    require(unshadowed.getPixelAt(offset,below).getBrightness()>
+            idleWithShadow.getPixelAt(offset,below).getBrightness()+.1f,"Remove the outer shadow on open");
+    require(face(unshadowed).getPixelAt(4,idle.getHeight()/2).getBrightness()>
+            idle.getPixelAt(4,idle.getHeight()/2).getBrightness()+.02f,"Remove the inset shadow on open");
 
     button->onClick();
     button->setState(juce::Button::buttonNormal);
     pump();
     auto* picker=find(ui,"soulTrainPicker",true);
     require(picker!=nullptr,"Open the menu to check its frame");
-    const auto open=capture();
+    const auto open=face(capture());
     const auto menuBounds=choiceMenuBounds(ui,*picker);
     require(menuBounds.getHorizontalRange()==bounds.getHorizontalRange(),
             "Match Clock source field and popup width and alignment exactly");
     const auto menu=ui.createComponentSnapshot(menuBounds);
-    require(distance(top(open),top(pressed))<=2 && distance(top(open),top(menu))<=2,
-            "Use the identical frame on the open choice and its menu");
+    const auto side=face(unshadowed).getPixelAt(1,open.getHeight()*3/4);
+    require(top(open)==soultrain::choiceOpenBorder && top(menu)==top(open) && side==top(open),
+            "Use the same solid two-pixel frame on the open choice and its menu");
 
     require(picker->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"Select the current menu row");
     for (int i=0;i<20 && find(ui,"soulTrainPicker",true);++i) pump(.025);
     require(find(ui,"soulTrainPicker",true)==nullptr,"Dismiss the menu after selection");
     // Exercise the focus event even when another app owns the native window focus.
-    trigger.focusGained(juce::Component::focusChangedDirectly);
+    trigger.focusGained(juce::Component::focusChangedByTabKey);
     button->setState(juce::Button::buttonNormal);
-    require(distance(top(capture()),top(idle))<=2,"Restore the default frame outside the control after selection");
+    require(top(face(capture()))==top(idle),"Restore the default frame after selection, including keyboard focus");
 
     const auto stride=idle.getWidth()+12;
     juce::Image states(juce::Image::RGB,stride*2+menu.getWidth(),open.getHeight()+4+menu.getHeight(),true);
@@ -172,7 +185,7 @@ void checkChoiceFrameStates(SoulTrainJuce& ui,juce::Component& trigger,const juc
     g.drawImageAt(menu,stride*2,open.getHeight()+4);
     auto png=output.getChildFile(ui.currentScene()+"-choice-states.png").createOutputStream();
     require(png && juce::PNGImageFormat().writeImageToStream(states,*png),"Save the rendered choice states");
-    std::cout<<"PASS: choice frame hover and press, stable caption glow, and reset after selection\n";
+    std::cout<<"PASS: choice frame, hover-only border change, shadow removal, shared menu frame and keyboard focus\n";
 }
 
 void checkWaveMenuWidth(SoulTrainJuce& ui,bool kStation) {
@@ -917,12 +930,13 @@ void checkDrumSequencer(SoulTrainJuce& ui,Processor& processor,const juce::File&
     click("drumSequencerEdit");
     for (int row=1;row<=10;++row) {
         const auto* sound=find(ui,"drumSound"+String(row),true);
-        require(sound && sound->getHeight()==36,"Match the drum selector to the standard box height");
+        require(sound && sound->getHeight()==soultrain::choiceBoxHeight,"Match the drum selector to the standard box height");
     }
     auto* assignedKeys=dynamic_cast<juce::Button*>(find(ui,"drumAssignedKeys",true));
     auto* retrigger=dynamic_cast<juce::Button*>(find(ui,"drumRetrigger",true));
     const auto* switchAfter=find(ui,"drumSwitchAfter",true);
-    require(assignedKeys && switchAfter && !assignedKeys->getToggleState() && switchAfter->getHeight()==36,
+    require(assignedKeys && switchAfter && !assignedKeys->getToggleState() &&
+            switchAfter->getHeight()==soultrain::choiceBoxHeight,
             "Show the assigned-keys LED and the standard switch timing ComboBox");
     require(retrigger && retrigger->getToggleState() && !retrigger->getBounds().intersects(assignedKeys->getBounds()),
             "Show the default-on Retrigger control next to Assigned Keys");
@@ -1846,9 +1860,10 @@ void checkOutputGainControls(Processor& processor,const juce::File& output) {
     auto* k=dynamic_cast<juce::Slider*>(find(*ui,"kOutputGain",true));
     auto* ks=dynamic_cast<juce::Slider*>(find(*ui,"ksOutputGain",true));
     auto* match=dynamic_cast<juce::ToggleButton*>(find(*ui,"matchFirmwareGain",true));
-    auto* reference=dynamic_cast<juce::TextButton*>(find(*ui,"gainBalanceKSReference",true));
-    auto* center=dynamic_cast<juce::TextButton*>(find(*ui,"gainBalanceCentered",true));
-    require(k && ks && match && reference && center,"Find both gain controls and both Match choices");
+    auto* preset=dynamic_cast<juce::Button*>(find(*ui,"firmwareGainPreset",true));
+    require(k && ks && k->isRotary() && ks->isRotary() && match && preset,
+            "Find the rotary gain controls, Match LED and preset menu");
+    const std::array<String,2> labels{String::fromUTF8("K −12 dB / KS 0 dB"),String::fromUTF8("K −6 dB / KS +6 dB")};
     const auto checkControls=[&](int kDb,int ksDb,bool matched,Balance balance){
         const auto settings=processor.outputGain();
         require(k->getValue()==kDb && ks->getValue()==ksDb &&
@@ -1857,9 +1872,7 @@ void checkOutputGainControls(Processor& processor,const juce::File& output) {
                 String(k->getValue())+"/"+String(ks->getValue())+" and Match reads "+String(int(settings.match)));
         require(match->getToggleState()==matched && settings.match==matched && settings.balance==balance &&
                 k->isEnabled()==!matched && ks->isEnabled()==!matched &&
-                reference->isEnabled()==matched && center->isEnabled()==matched &&
-                reference->getToggleState()==(matched && balance==Balance::KSReference) &&
-                center->getToggleState()==(matched && balance==Balance::Centered),
+                preset->isEnabled()==matched && preset->getButtonText()==labels[size_t(balance)],
                 "Match must switch from the two manual controls to one balance");
     };
     const auto click=[](juce::Button& button){
@@ -1874,6 +1887,12 @@ void checkOutputGainControls(Processor& processor,const juce::File& output) {
         target.mouseUp(mouse({}));
         pump();
     };
+    const auto select=[&](Balance balance) {
+        click(*preset);
+        auto* picker=find(*ui,"soulTrainPicker",true);
+        require(picker && picker->getNumChildComponents()==2,"Open both loudness presets in the shared choice menu");
+        press(*picker,labels[size_t(balance)]);
+    };
     const auto captureState=[&](const String& state){
         const auto image=editor->createComponentSnapshot(editor->getLocalBounds());
         auto stream=output.getChildFile(model+"-Output-Gain-"+state+".png").createOutputStream();
@@ -1882,7 +1901,7 @@ void checkOutputGainControls(Processor& processor,const juce::File& output) {
     };
     checkControls(0,0,false,Balance::KSReference);
     require(k->getMinimum()==-12 && k->getMaximum()==12 && k->getInterval()==1 &&
-            ks->getMinimum()==-12 && ks->getMaximum()==12 && ks->getInterval()==1,"Both sliders use 1 dB steps from -12 to +12");
+            ks->getMinimum()==-12 && ks->getMaximum()==12 && ks->getInterval()==1,"Both knobs use 1 dB steps from -12 to +12");
     k->setValue(-3,juce::sendNotificationSync);
     ks->setValue(2,juce::sendNotificationSync);
     checkControls(-3,2,false,Balance::KSReference);
@@ -1890,16 +1909,16 @@ void checkOutputGainControls(Processor& processor,const juce::File& output) {
     click(*match);
     checkControls(-12,0,true,Balance::KSReference);
     captureState("ks-reference");
-    click(*center);
+    select(Balance::Centered);
     checkControls(-6,6,true,Balance::Centered);
     captureState("centered");
-    click(*reference);
+    select(Balance::KSReference);
     checkControls(-12,0,true,Balance::KSReference);
     click(*match);
     checkControls(-3,2,false,Balance::KSReference);
     require(ui->showPage("Main") && !find(*ui,"firmwareOutputGain",true),"Output Gain appears in Setup only");
     window.clearContentComponent();
-    std::cout<<"OUTPUT_GAIN_UI "<<model<<" PASS manual sliders, both balances, and manual restore\n";
+    std::cout<<"OUTPUT_GAIN_UI "<<model<<" PASS rotary gain, both menu presets, and manual restore\n";
 }
 
 void checkEnvelopeFader(SoulTrainJuce& ui,Processor& processor) {
@@ -2446,24 +2465,21 @@ void checkControlSizes(SoulTrainJuce& ui,Processor& processor,Browser& browser,c
     open("Main");
     checkWaveMenuWidth(ui,processor.isKStation());
     checkHeight("Mono",34);
-    checkHeight("voices",36);
-    checkHeight("lfo1 wave",36);
+    checkHeight("voices",soultrain::choiceBoxHeight);
+    checkHeight("lfo1 wave",soultrain::choiceBoxHeight);
     open("Extra");
     checkHeight("Mono",34);
-    checkHeight("voices",36);
+    checkHeight("voices",soultrain::choiceBoxHeight);
     open("Browser");
     checkHeight("Columns",34);
     checkHeight("Export .syx…",34);
-    checkHeight("Instrument",36);
-    checkHeight("Source",36);
+    checkHeight("Instrument",soultrain::choiceBoxHeight);
+    checkHeight("Source",soultrain::choiceBoxHeight);
     open("Setup");
-    checkHeight("Rescan folders",34);
-    checkHeight("Panic",34);
-    checkHeight("Firmware",36);
-    checkHeight("On firmware change",36);
-    checkHeight("Audio buffer profile",36);
-    const auto control=[&](const String& name) -> juce::Component& {
-        auto* item=find(ui,name,false);
+    for (const auto* name:{"Rescan folders","Panic","Firmware","On firmware change","Audio buffer profile"})
+        checkHeight(name,soultrain::setupControlHeight);
+    const auto control=[&](const String& name,bool byId=false) -> juce::Component& {
+        auto* item=find(ui,name,byId);
         require(item!=nullptr,"Find "+name+" in Setup");
         return *item;
     };
@@ -2471,15 +2487,28 @@ void checkControlSizes(SoulTrainJuce& ui,Processor& processor,Browser& browser,c
     const auto clock=control("Clock source").getBounds();
     const auto audio=control("Audio buffer profile").getBounds();
     const auto data=control("Interface size").getBounds();
+    const auto skin=control("Skin").getBounds();
+    const auto gain=control("firmwareOutputGain",true).getBounds();
     require(!find(ui,"Control MIDI channel",false),"Setup must use the controller's MIDI channel automatically");
-    require(model.getY()==clock.getY() && model.getRight()<clock.getX(),
+    require(model.getY()==clock.getY() && clock.getX()-model.getRight()==14,
             "Place Model and Clock source in one row");
     require(audio.getX()==model.getX() && audio.getY()>clock.getBottom(),
             "Place audio processing below Synth and MIDI");
-    require(data.getX()>clock.getRight() && data.getRight()<1000 &&
-            control("Skins folder").getX()<data.getX(),
-            "Move Data and Skin into the next column");
-    capture(ui,processor,browser,output,"Setup",0,"-compact");
+    require(skin.getX()>audio.getRight() && data.getX()-skin.getRight()==14 && gain.getX()>data.getRight() &&
+            gain.getY()<skin.getY() && skin.getY()==control("Firmware").getY(),
+            "Align Synth and MIDI, Data and Skin, and Output Gain in three columns");
+    const auto folder=control(String::fromUTF8("Choose Silver-K folder…")).getBounds();
+    require(folder.getWidth()==folder.getHeight() && folder.getY()==model.getY() && folder.getRight()==data.getRight(),
+            "Align the square browse button with the folder field and the full column");
+    const auto openSkins=control("Skins folder").getBounds(), exportTemplate=control("Export template").getBounds(),
+               rescan=control("Rescan folders").getBounds();
+    require(openSkins.getX()==skin.getX() && rescan.getRight()==data.getRight() &&
+            openSkins.getY()==exportTemplate.getY() && exportTemplate.getY()==rescan.getY() &&
+            exportTemplate.getX()-openSkins.getRight()==14 && rescan.getX()-exportTemplate.getRight()==14 &&
+            std::abs(openSkins.getWidth()-exportTemplate.getWidth())<=1 &&
+            std::abs(rescan.getWidth()-exportTemplate.getWidth())<=1,
+            "Fill the resource action row with three equal buttons and two 14 px gaps");
+    capture(ui,processor,browser,output,"Setup",0,"-reference");
     checkChoiceFrameStates(ui,control("Clock source"),output);
     for (const auto* name:{"Setup model","Clock source",
                           "Firmware","On firmware change","Audio buffer profile","Interface size"}) {
@@ -2514,10 +2543,10 @@ void checkControlSizes(SoulTrainJuce& ui,Processor& processor,Browser& browser,c
     flush(processor,224);
     require(processor.performanceMode(),"Enter KS Performance to check the note menus");
     open("Perf");
-    checkHeight("Part 1 preset",36);
-    checkHeight("Part 1 MIDI channel",36);
-    checkHeight("Part 1 Low note",36);
-    checkHeight("Part 1 High note",36);
+    checkHeight("Part 1 preset",soultrain::choiceBoxHeight);
+    checkHeight("Part 1 MIDI channel",soultrain::choiceBoxHeight);
+    checkHeight("Part 1 Low note",soultrain::choiceBoxHeight);
+    checkHeight("Part 1 High note",soultrain::choiceBoxHeight);
     checkHeight("Edit sound · Part 1",34);
     const auto* canvas=find(ui,"soulTrainJuce",true);
     require(canvas!=nullptr,"Find the Performance surface");

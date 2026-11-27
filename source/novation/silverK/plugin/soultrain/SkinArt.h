@@ -12,7 +12,6 @@
 namespace soultrain {
 
 inline constexpr int regularButtonHeight=34;
-inline constexpr int choiceBoxHeight=36;
 
 inline juce::Rectangle<float> rect(const juce::var& value)
 {

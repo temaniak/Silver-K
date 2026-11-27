@@ -1,22 +1,77 @@
 #pragma once
 
 #include "SoulTrainGlow.h"
+#include <map>
 #include <optional>
 
 namespace soultrain {
 
 inline constexpr float choiceFontSize=14.f;
-inline constexpr int choiceFontWeight=500;
+inline constexpr int choiceFontWeight=400;
+inline constexpr int choiceBoxHeight=38,setupControlHeight=37,choiceShadowMargin=8;
 inline constexpr auto choiceMenuOpenProperty="soulTrainChoiceMenuOpen";
 inline const juce::Colour choiceInk(0xff84ddf8);
+inline const juce::Colour choiceOpenBorder(0xff91a7bd);
 
 enum class ChoiceState { normal, hover, open };
-enum class ChoiceGlow { none, normal };
+enum class ChoiceGlow { none, normal, selection };
 
-inline ChoiceState choiceState(bool enabled,bool pressedOrOpen,bool hovered)
+inline ChoiceState choiceState(bool enabled,bool open,bool hovered)
 {
     if (!enabled) return ChoiceState::normal;
-    return pressedOrOpen?ChoiceState::open:hovered?ChoiceState::hover:ChoiceState::normal;
+    return open?ChoiceState::open:hovered?ChoiceState::hover:ChoiceState::normal;
+}
+
+inline void paintFieldShadow(juce::Graphics& g,juce::Rectangle<int> bounds,juce::Colour ink,bool inset)
+{
+    if (bounds.isEmpty()) return;
+    static std::map<std::pair<int,int>,ControlShadow> inside,outside;
+    auto& cache=inset?inside:outside;
+    const auto key=std::make_pair(bounds.getWidth(),bounds.getHeight());
+    auto found=cache.find(key);
+    if (found==cache.end())
+        found=cache.emplace(key,rectangularShadow(bounds.withZeroOrigin(),inset?5:4,inset?0:2,inset)).first;
+    const auto& shadow=found->second;
+    g.setColour(ink);
+    g.drawImage(shadow.image,shadow.bounds+bounds.getPosition().toFloat(),
+                juce::RectanglePlacement::stretchToFit,true);
+}
+
+inline void paintChoiceShadow(juce::Graphics& g,juce::Rectangle<int> bounds,ChoiceState state,float opacity=1.f)
+{
+    const auto trigger=bounds.reduced(1);
+    if (state!=ChoiceState::open && !trigger.contains(g.getClipBounds()) &&
+        g.clipRegionIntersects(bounds.expanded(choiceShadowMargin)))
+        paintFieldShadow(g,trigger,juce::Colour(0x88000000).withMultipliedAlpha(opacity),false);
+}
+
+inline void paintChoiceBox(juce::Graphics& g,juce::Rectangle<int> bounds,ChoiceState state,
+                           float opacity=1.f)
+{
+    const auto trigger=bounds.toFloat().reduced(1.f);
+    const auto face=trigger.reduced(2.f);
+    const auto colour=[opacity](juce::uint32 argb){return juce::Colour(argb).withMultipliedAlpha(opacity);};
+    g.setColour(colour(0x4d000000));
+    g.drawRect(bounds.toFloat(),1.f);
+
+    if (state==ChoiceState::open)
+        g.setColour(choiceOpenBorder.withMultipliedAlpha(opacity));
+    else {
+        const auto hover=state==ChoiceState::hover;
+        const auto bottom=colour(hover?0xff5b6878:0xff3e4d60);
+        juce::ColourGradient border(colour(hover?0xff7c90a3:0xff657c93),trigger.getTopLeft(),
+                                    bottom,trigger.getBottomLeft(),false);
+        border.addColour(.55,bottom);
+        g.setGradientFill(border);
+    }
+    g.drawRect(trigger,2.f);
+
+    juce::ColourGradient fill(colour(0xff21364c),face.getTopLeft(),colour(0xff132741),face.getBottomLeft(),false);
+    fill.addColour(.52,colour(0xff1a2e46));
+    g.setGradientFill(fill);
+    g.fillRect(face);
+    if (state!=ChoiceState::open)
+        paintFieldShadow(g,face.toNearestIntEdges(),colour(0xff06121e),true);
 }
 
 inline void paintChoiceFrame(juce::Graphics& g,juce::Rectangle<float> bounds,ChoiceState state,
@@ -31,8 +86,7 @@ inline void paintChoiceFrame(juce::Graphics& g,juce::Rectangle<float> bounds,Cho
         dark=dark.interpolatedWith(juce::Colours::white,.15f);
     } else if (state==ChoiceState::open) {
         // The field and popup share the lighter stroke from the open reference.
-        light=juce::Colour(0xff94aac1);
-        dark=juce::Colour(0xff91a7be);
+        light=dark=choiceOpenBorder;
     }
     constexpr float insetFromTop=9.02778f/50.f;
     const juce::Point<float> upper{bounds.getX(),bounds.getY()-bounds.getHeight()*insetFromTop};
@@ -74,8 +128,12 @@ public:
         if (!g.reduceClipRegion(bounds.expanded(3.f,0.f).getSmallestIntegerContainer())) return;
         g.addTransform(juce::AffineTransform::translation(x,bounds.getCentreY()+baseline));
         if (illumination!=ChoiceGlow::none) {
-            static const std::vector<TextShadow> shadows{{choiceInk,0.f,0.f,6.f}};
-            if (!glow) glow.emplace(outline,shadows);
+            const auto selected=illumination==ChoiceGlow::selection;
+            if (!glow || glowStyle!=illumination) {
+                glow.emplace(outline,std::vector<TextShadow>{
+                    {selected?choiceInk.withAlpha(juce::uint8(0x50)):choiceInk,0.f,0.f,selected?4.f:6.f}});
+                glowStyle=illumination;
+            }
             glow->draw(g,opacity);
         }
         // Fill the outlines at the current device scale, including fractional zoom.
@@ -89,6 +147,7 @@ private:
     float availableWidth=0.f,baseline=0.f,advance=0.f;
     juce::Path outline;
     mutable std::optional<CaptionGlow> glow;
+    mutable ChoiceGlow glowStyle=ChoiceGlow::none;
     SharpGlyphMask sharp;
 };
 
