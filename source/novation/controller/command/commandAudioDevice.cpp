@@ -312,8 +312,17 @@ struct CommandAudioDevice::Worker {
             trace->callback(timing);
         }
 #endif
-        if (block.offline)
-            waitForOutput(end + lead);
+        if (block.offline) {
+            if (block.prefetch && format.maximumBlock < lead) {
+                // The current block has been drained. Keep enough queued PCM for
+                // an immediate realtime callback of any prepared size. The worker
+                // can fill the rest of the reserve after the SDK call returns.
+                while (ready.load(std::memory_order_acquire) && output.size() < format.maximumBlock)
+                    std::this_thread::yield();
+            } else {
+                waitForOutput(end + lead);
+            }
+        }
     }
 
     void waitForOutput(uint64_t at) const noexcept {

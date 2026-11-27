@@ -44,16 +44,18 @@ For a K-Station A/B, launch a fresh process with `SILVER_EXPERIMENT_ARP_CONTROL_
 
 `SILVER_TEST_ARP_CONTROL_BLOCKS=N` changes only the test sender's update cadence. Use it to measure raw MIDI at a lower input rate. With `N>=4`, `SILVER_TEST_ARP_STAGGER=1` sends the simultaneous controls in successive blocks of each cadence period.
 
-An optional macOS VST3 SDK host checks full-speed Prefetch (mode 1) against Offline (mode 2). Supply a private raw Silver-K processor state selecting an audible generated oscillator program and its locally accessible ROMs:
+An optional macOS VST3 SDK host compares full-speed Prefetch (mode 1), Offline (mode 2), and live mode changes (mode 3). Supply a private raw Silver-K processor state selecting an audible generated oscillator program and its locally accessible ROMs. Give each run an isolated settings folder via `SILVER_K_DATA`.
 
 ```sh
 cmake --build build --target silver_vst3_prefetch_check -j 6
-build/source/novation/silverK/buildStandalone/silverPlugin/silver_vst3_prefetch_check /path/to/Silver-K.vst3 /path/to/processor.state 1 /tmp/silver-prefetch.f32
-build/source/novation/silverK/buildStandalone/silverPlugin/silver_vst3_prefetch_check /path/to/Silver-K.vst3 /path/to/processor.state 2 /tmp/silver-offline.f32
+SILVER_K_DATA=/tmp/silver-prefetch-profile build/source/novation/silverK/buildStandalone/silverPlugin/silver_vst3_prefetch_check /path/to/Silver-K.vst3 /path/to/processor.state 1 /tmp/silver-prefetch.f32
+SILVER_K_DATA=/tmp/silver-offline-profile build/source/novation/silverK/buildStandalone/silverPlugin/silver_vst3_prefetch_check /path/to/Silver-K.vst3 /path/to/processor.state 2 /tmp/silver-offline.f32
+SILVER_K_DATA=/tmp/silver-transition-profile build/source/novation/silverK/buildStandalone/silverPlugin/silver_vst3_prefetch_check /path/to/Silver-K.vst3 /path/to/processor.state 3 /tmp/silver-prefetch-transitions.f32
 cmp /tmp/silver-prefetch.f32 /tmp/silver-offline.f32
+cmp /tmp/silver-prefetch.f32 /tmp/silver-prefetch-transitions.f32
 ```
 
-Each run requires finite, audible stereo float PCM and zero missed frames. On macOS, Prefetch uses the existing full-speed render path with unchanged DSP quality; the realtime mode retains its nonblocking queue consumer. These full-speed checks do not measure realtime callback performance. Validate that separately in a DAW; retain private state and PCM locally.
+Each run requires finite, audible stereo float PCM and zero missed frames. Mode 3 puts a maximum-size Realtime block immediately after a short Prefetch block in the same active SDK instance. Prefetch returns with a full prepared block available to Realtime and the DSP worker fills the remaining reserve asynchronously. Use a paced host run to measure CPU and callback times. Retain private state and PCM locally.
 
 macOS bundles receive an ad hoc signature for local testing. Signing for distribution is a separate step. Deployment target 12.0 is not a claim that all older macOS releases have been tested. Validate Apple Silicon natively, x86_64 under Rosetta, and physical Intel Macs separately.
 

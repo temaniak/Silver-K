@@ -1,6 +1,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #define JUCE_VST3HEADERS_INCLUDE_HEADERS_ONLY 1
 #include <juce_audio_processors/format_types/juce_VST3Headers.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <fstream>
@@ -38,12 +39,14 @@ struct Visitor final:juce::ExtensionsVisitor {
 }
 
 // Private processor state must select an audible generated oscillator program.
-// Run once with mode 1 (kPrefetch) and once with 2 (kOffline), then compare PCM.
-// This intentionally calls the actual SDK at full speed without host pacing.
+// Compare PCM from Prefetch, Offline, and immediate Prefetch-to-Realtime
+// transitions. Calls run at full speed, including the transition block.
 int main(int argc,char** argv){try{
- require(argc==5,"Usage: silver_vst3_prefetch_check bundle processor.state mode[1|2] output.f32");
+ require(argc==5,"Usage: silver_vst3_prefetch_check bundle processor.state mode[1|2|3] output.f32");
  const int mode=std::stoi(argv[3]);
- require(mode==Vst::kPrefetch || mode==Vst::kOffline,"Use prefetch or offline mode");
+ constexpr int transitionMode=3;
+ const bool transitions=mode==transitionMode;
+ require(mode==Vst::kPrefetch || mode==Vst::kOffline || transitions,"Use prefetch, offline or transition mode");
  juce::ScopedJuceInitialiser_GUI gui;
  juce::VST3PluginFormat format;
  juce::OwnedArray<juce::PluginDescription> descriptions;
@@ -55,6 +58,15 @@ int main(int argc,char** argv){try{
 
  juce::MemoryBlock state;
  require(juce::File(argv[2]).loadFileAsData(state),"State read");
+ const auto settings=juce::SystemStats::getEnvironmentVariable("SILVER_K_DATA",{});
+ if(settings.isNotEmpty()){
+  const auto dataFolder=juce::File(settings).getChildFile("Silver-K");
+  require(dataFolder.createDirectory().wasOk(),"Isolated profile directory");
+  const auto inner=juce::AudioProcessor::getXmlFromBinary(state.getData(),int(state.getSize()));
+  require(inner && inner->hasTagName("SilverParameters"),"Raw processor state");
+  inner->setAttribute("dataFolder",dataFolder.getFullPathName());
+  juce::AudioProcessor::copyXmlToBinary(*inner,state);
+ }
  juce::XmlElement wrapper("VST3PluginState");
  wrapper.createNewChildElement("IComponent")->addTextElement(state.toBase64Encoding());
  juce::MemoryBlock wrapped;
@@ -68,7 +80,7 @@ int main(int argc,char** argv){try{
  visitor.audio->setProcessing(false);
  visitor.component->setActive(false);
  Vst::ProcessSetup setup{};
- setup.processMode=mode;setup.symbolicSampleSize=Vst::kSample32;
+ setup.processMode=transitions?Vst::kRealtime:mode;setup.symbolicSampleSize=Vst::kSample32;
  setup.maxSamplesPerBlock=256;setup.sampleRate=48000;
  require(visitor.audio->setupProcessing(setup)==kResultOk,"SDK setup");
  require(visitor.component->setActive(true)==kResultOk,"SDK active");
@@ -83,15 +95,25 @@ int main(int argc,char** argv){try{
  context.state=Vst::ProcessContext::kPlaying|Vst::ProcessContext::kTempoValid|Vst::ProcessContext::kProjectTimeMusicValid;
  Events events;
  Vst::ProcessData data{};
- data.processMode=mode;data.symbolicSampleSize=Vst::kSample32;
- data.numSamples=256;data.numOutputs=1;data.outputs=&output;
+ data.symbolicSampleSize=Vst::kSample32;
+ data.numOutputs=1;data.outputs=&output;
  data.inputEvents=&events;data.processContext=&context;
  std::ofstream out(argv[4],std::ios::binary);
  require(bool(out),"PCM output");
  double peak=0;
  uint64_t hash=1469598103934665603ull;
- for(unsigned n=0;n<192000;n+=256){
-  events.present=n==0 || n==144128;
+ constexpr std::array<unsigned,5> blockSizes{64,256,192,256,256};
+ constexpr unsigned duration=192000, releaseFrame=144128;
+ unsigned realtimeBlocks=0;
+ for(unsigned n=0,index=0;n<duration;++index){
+  const auto slot=index%blockSizes.size();
+  const auto frames=std::min(blockSizes[slot],duration-n);
+  // The largest prepared block follows a short Prefetch block without a gap.
+  const bool realtime=transitions && slot==1;
+  data.processMode=transitions?(realtime?Vst::kRealtime:Vst::kPrefetch):mode;
+  data.numSamples=int32(frames);
+  realtimeBlocks+=realtime;
+  events.present=n==0 || (n<=releaseFrame && releaseFrame<n+frames);
   if(events.present){
    events.value={};
    if(n==0){
@@ -100,13 +122,14 @@ int main(int argc,char** argv){try{
     events.value.noteOn.velocity=1;events.value.noteOn.noteId=-1;
    }else{
     events.value.type=Vst::Event::kNoteOffEvent;
+    events.value.sampleOffset=int32(releaseFrame-n);
     events.value.noteOff.channel=0;events.value.noteOff.pitch=24;
     events.value.noteOff.noteId=-1;
    }
   }
   context.projectTimeSamples=n;context.projectTimeMusic=n/28800.;
   require(visitor.audio->process(data)==kResultOk,"SDK process");
-  for(unsigned i=0;i<256;++i)for(unsigned channel=0;channel<2;++channel){
+  for(unsigned i=0;i<frames;++i)for(unsigned channel=0;channel<2;++channel){
    const float sample=audio[channel][i];
    require(std::isfinite(sample),"Finite audio");
    peak=std::max(peak,double(std::abs(sample)));
@@ -115,6 +138,7 @@ int main(int argc,char** argv){try{
    const auto* bytes=reinterpret_cast<const uint8_t*>(&sample);
    for(unsigned j=0;j<sizeof(sample);++j){hash^=bytes[j];hash*=1099511628211ull;}
   }
+  n+=frames;
  }
  require(bool(out),"PCM write");
  visitor.audio->setProcessing(false);
@@ -126,7 +150,7 @@ int main(int argc,char** argv){try{
  const auto inner=juce::AudioProcessor::getXmlFromBinary(state.getData(),int(state.getSize()));
  require(inner && inner->hasTagName("SilverParameters") && inner->hasAttribute("underruns"),"Saved processor");
  const auto missed=inner->getStringAttribute("underruns").getLargeIntValue();
- std::cout<<"mode="<<mode<<" hash="<<hash<<" peak="<<peak<<" missed="<<missed<<std::endl;
- require(peak>1e-5 && missed==0,"Audio or underruns");
+ std::cout<<"mode="<<mode<<" realtime_blocks="<<realtimeBlocks<<" hash="<<hash<<" peak="<<peak<<" missed="<<missed<<std::endl;
+ require((!transitions || realtimeBlocks>0) && peak>1e-5 && missed==0,"Audio, transition count or underruns");
  return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<std::endl;return 1;}}

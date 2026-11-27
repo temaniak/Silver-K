@@ -42,8 +42,37 @@ if(APPLE)
             message(FATAL_ERROR "Unrecognized JUCE VST3 processing-mode adapter")
         endif()
     endforeach()
+    # The command audio queue needs to distinguish lookahead from export.
+    # Set this alongside the existing flag on each SDK process call.
+    set(prefetch_call "pluginInstance->setVST3Prefetch (data.processMode == Vst::kPrefetch);")
+    string(FIND "${vst3_text}" "${prefetch_call}" prefetch_position)
+    if(prefetch_position EQUAL -1)
+        set(process_mode_call "pluginInstance->setNonRealtime (data.processMode != Vst::kRealtime);")
+        string(REPLACE "${process_mode_call}" "${process_mode_call}\n            ${prefetch_call}" vst3_text "${vst3_text}")
+    endif()
     if(NOT vst3_text STREQUAL vst3_original)
         file(WRITE "${vst3_source}" "${vst3_text}")
+    endif()
+
+    set(processor_header "${JUCE_SOURCE}/modules/juce_audio_processors/processors/juce_AudioProcessor.h")
+    file(READ "${processor_header}" processor_text)
+    string(FIND "${processor_text}" "bool isVST3Prefetch()" prefetch_position)
+    if(prefetch_position EQUAL -1)
+        set(realtime_setter "virtual void setNonRealtime (bool isNonRealtime) noexcept;")
+        set(realtime_flag "std::atomic<bool> nonRealtime { false };")
+        foreach(anchor realtime_setter realtime_flag)
+            string(FIND "${processor_text}" "${${anchor}}" anchor_position)
+            if(anchor_position EQUAL -1)
+                message(FATAL_ERROR "Unrecognized JUCE AudioProcessor realtime mode field")
+            endif()
+        endforeach()
+        string(REPLACE "${realtime_setter}" "${realtime_setter}
+
+    // The VST3 wrapper writes this immediately before processBlock under the callback lock.
+    void setVST3Prefetch (bool prefetch) noexcept { vst3Prefetch = prefetch; }
+    bool isVST3Prefetch() const noexcept { return vst3Prefetch; }" processor_text "${processor_text}")
+        string(REPLACE "${realtime_flag}" "${realtime_flag}\n    bool vst3Prefetch = false;" processor_text "${processor_text}")
+        file(WRITE "${processor_header}" "${processor_text}")
     endif()
     set(snapshot_source "${JUCE_SOURCE}/modules/juce_gui_basics/native/juce_Windowing_mac.mm")
     file(READ "${snapshot_source}" snapshot_text)

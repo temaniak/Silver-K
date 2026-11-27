@@ -228,6 +228,7 @@ private:
  std::atomic<bool> resetClock{true};
  struct HostTiming { HostClock::Position position; std::optional<HostLoop> loop; };
  HostTiming prepareClockPosition();
+ bool isHostPrefetch() const noexcept;
  template<class Emit> void sendTimedMidi(const juce::MidiBuffer& midi,Emit emit){
   for(const auto m:midi){
    noteLearn.observe(m.data,size_t(m.numBytes));

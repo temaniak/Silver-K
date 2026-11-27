@@ -99,7 +99,7 @@ bool CommandEngine::partMidi(unsigned part, const uint8_t* data, size_t size) no
 
 void CommandEngine::render(const std::array<float*, 4>& output, unsigned frames, bool offline,
                            const float* left, const float* right,
-                           HostClock::Position position, std::optional<HostLoop> loop) noexcept {
+                           HostClock::Position position, std::optional<HostLoop> loop, bool prefetch) noexcept {
     struct Cursor {
         const CommandEngine& engine;
         unsigned index = 0, start = 0, end = 0, frames;
@@ -148,8 +148,10 @@ void CommandEngine::render(const std::array<float*, 4>& output, unsigned frames,
         for (auto*& channel : channels)
             if (channel)
                 channel += cursor.start;
-        device_->process({channels, left ? left + cursor.start : nullptr, right ? right + cursor.start : nullptr,
-                          count, slicePosition, offline}, midi);
+        Device::Block block{channels, left ? left + cursor.start : nullptr, right ? right + cursor.start : nullptr,
+                            count, slicePosition, offline};
+        block.prefetch = prefetch;
+        device_->process(block, midi);
         cursor.start = cursor.end;
         if (wraps) {
             position.ppq = loop->startPpq;

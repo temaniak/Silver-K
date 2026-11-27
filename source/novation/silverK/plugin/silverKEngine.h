@@ -22,7 +22,8 @@ public:
     bool partMidi(unsigned part, const uint8_t*, size_t) noexcept;
     void render(const std::array<float*, 4>&, unsigned frames, bool offline,
                 const float* left, const float* right,
-                HostClock::Position position = {}, std::optional<HostLoop> loop = {}) noexcept;
+                HostClock::Position position = {}, std::optional<HostLoop> loop = {},
+                bool prefetch = false) noexcept;
     std::vector<uint8_t> saveArchive();
 
     unsigned latency() const noexcept { return device_->latency(); }

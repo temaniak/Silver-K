@@ -59,6 +59,7 @@ public:
         bool offline;
         const ControllerEvent* automation = nullptr;
         size_t automationCount = 0;
+        bool prefetch = false;
     };
     struct MidiEvent {
         uint32_t offset;

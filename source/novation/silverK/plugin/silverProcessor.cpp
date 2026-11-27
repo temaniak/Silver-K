@@ -382,6 +382,14 @@ void Processor::applyOutputGain(juce::AudioBuffer<float>& audio,bool kStation)no
  }
  if(db!=0 || outputGainRamp.isSmoothing())outputGainRamp.applyGain(audio,audio.getNumSamples());
 }
+bool Processor::isHostPrefetch() const noexcept {
+#if JUCE_MAC
+ return isVST3Prefetch();
+#else
+ return false;
+#endif
+}
+
 void Processor::processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& midi){
  using namespace baseLib::performance;
  juce::ScopedNoDenormals no;
@@ -448,7 +456,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& m
  if(wrapperType==wrapperType_Standalone && getMainBusNumOutputChannels()==4){channels[2]=audio.getWritePointer(2);channels[3]=audio.getWritePointer(3);}
  else if(getBusCount(false)>1 && getBus(false,1)->isEnabled()){auto aux=getBusBuffer(audio,false,1);channels[2]=aux.getWritePointer(0);channels[3]=aux.getWritePointer(1);}
  controlTiming.finish();Scope renderTiming(&performanceDiagnostics,Metric::AudioRender,uint64_t(audio.getNumSamples()));
- d->render(channels,audio.getNumSamples(),isNonRealtime(),getTotalNumInputChannels()?audio.getReadPointer(0):nullptr,getTotalNumInputChannels()>1?audio.getReadPointer(1):nullptr,position,loop);midi.clear();
+ d->render(channels,audio.getNumSamples(),isNonRealtime(),getTotalNumInputChannels()?audio.getReadPointer(0):nullptr,getTotalNumInputChannels()>1?audio.getReadPointer(1):nullptr,position,loop,isHostPrefetch());midi.clear();
  applyOutputGain(audio,false);
 }
 juce::String Processor::status()const{
@@ -1016,7 +1024,7 @@ void Processor::processK(KEngine& engine,juce::AudioBuffer<float>& audio,juce::M
  controlTiming.finish();baseLib::performance::Scope renderTiming(&performanceDiagnostics,baseLib::performance::Metric::AudioRender,uint64_t(audio.getNumSamples()));
  engine.render({audio.getWritePointer(0),audio.getWritePointer(1),nullptr,nullptr},audio.getNumSamples(),isNonRealtime(),
                getTotalNumInputChannels()?audio.getReadPointer(0):nullptr,getTotalNumInputChannels()>1?audio.getReadPointer(1):nullptr,
-               timing.position,timing.loop);
+               timing.position,timing.loop,isHostPrefetch());
  for(int ch=2;ch<audio.getNumChannels();++ch)audio.clear(ch,0,audio.getNumSamples());midi.clear();
 }
 Processor::DrumEditInfo Processor::drumEditInfo()const{
