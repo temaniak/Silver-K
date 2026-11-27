@@ -2264,6 +2264,15 @@ void checkBrowserControls(SoulTrainJuce& ui,Processor& processor,Browser& browse
     }
 
     const auto areaOf=[&](juce::Component& component){return ui.getLocalArea(&component,component.getLocalBounds());};
+    auto* saveCurrent=dynamic_cast<juce::Button*>(find(ui,String::fromUTF8("Save current…"),false));
+    auto* paths=dynamic_cast<juce::Button*>(find(ui,String::fromUTF8("Paths…"),false));
+    require(saveCurrent && paths,"Find the Browser Save current and Paths buttons");
+    const auto saveArea=areaOf(*saveCurrent), pathsArea=areaOf(*paths);
+    require(saveArea.getRight()<pathsArea.getX() && std::abs(saveArea.getCentreY()-pathsArea.getCentreY())<=1,
+            "Place Paths beside Save current with a visible gap");
+    require(ui.getComponentAt(saveArea.getCentre())==saveCurrent && ui.getComponentAt(pathsArea.getCentre())==paths,
+            "Both Browser actions must have their own hit target");
+
     auto* rescan=dynamic_cast<juce::Button*>(find(ui,"Rescan",false));
     require(rescan!=nullptr,"Find the Browser Rescan button");
     rescan->setState(juce::Button::buttonNormal);

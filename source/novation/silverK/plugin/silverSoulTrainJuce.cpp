@@ -3763,14 +3763,16 @@ private:
         compactFooter();
         linkFmCaptions();
         if (page=="Browser") {
-            const auto remove=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Remove source";});
-            if (remove!=widgets.end()) {
+            auto anchor=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name==saveCurrentCaption;});
+            if (anchor==widgets.end())
+                anchor=std::find_if(widgets.begin(),widgets.end(),[](const Widget& w){return w.name=="Remove source";});
+            if (anchor!=widgets.end()) {
                 Widget paths(juce::var{});
                 paths.name=paths.baseline=presetPathsCaption;
                 paths.role="button";
                 paths.visualType="small-button";
                 paths.fontSize=13.f;
-                paths.bounds=remove->bounds.withX(remove->bounds.getRight()+8.f).withWidth(78.f);
+                paths.bounds=anchor->bounds.withX(anchor->bounds.getRight()+8.f).withWidth(78.f);
                 widgets.push_back(std::move(paths));
             }
         }

@@ -18,6 +18,11 @@ add_library(silverCommandAudioHost STATIC "${ROOT}/source/novation/controller/co
 target_compile_features(silverCommandAudioHost PUBLIC cxx_std_17)
 target_link_libraries(silverCommandAudioHost PRIVATE baseLib dsp56kBase Threads::Threads)
 
+add_executable(silverCommandAudio_test "${ROOT}/source/novation/controller/command/commandAudioDevice_test.cpp")
+target_link_libraries(silverCommandAudio_test PRIVATE silverCommandAudioHost Threads::Threads)
+add_test(NAME silver_command_audio_queue COMMAND silverCommandAudio_test)
+set_tests_properties(silver_command_audio_queue PROPERTIES TIMEOUT 15)
+
 add_library(silverKCommandFeedback STATIC
     "${ROOT}/source/novation/kstation/kstationLib/command/kCommandVoiceFeedback.cpp"
     "${ROOT}/source/novation/kstation/kstationLib/command/kExpressionPacket.cpp"

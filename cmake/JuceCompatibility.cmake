@@ -25,7 +25,7 @@ if(profile_position EQUAL -1)
     file(WRITE "${standalone_source}" "${standalone_text}")
 endif()
 
-if(APPLE)
+if(APPLE OR WIN32)
     # VST3 kPrefetch requests realtime-quality audio at an arbitrary cadence,
     # including faster than realtime. Use the existing full-speed render path
     # so the emulation queue is not drained as if each call had a live deadline.
@@ -74,6 +74,9 @@ if(APPLE)
         string(REPLACE "${realtime_flag}" "${realtime_flag}\n    bool vst3Prefetch = false;" processor_text "${processor_text}")
         file(WRITE "${processor_header}" "${processor_text}")
     endif()
+endif()
+
+if(APPLE)
     set(snapshot_source "${JUCE_SOURCE}/modules/juce_gui_basics/native/juce_Windowing_mac.mm")
     file(READ "${snapshot_source}" snapshot_text)
     string(FIND "${snapshot_text}" "CGImageRef screenShot = CGWindowListCreateImage" legacy_position)

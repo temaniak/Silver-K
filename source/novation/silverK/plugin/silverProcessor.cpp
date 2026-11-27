@@ -383,7 +383,7 @@ void Processor::applyOutputGain(juce::AudioBuffer<float>& audio,bool kStation)no
  if(db!=0 || outputGainRamp.isSmoothing())outputGainRamp.applyGain(audio,audio.getNumSamples());
 }
 bool Processor::isHostPrefetch() const noexcept {
-#if JUCE_MAC
+#if JUCE_MAC || JUCE_WINDOWS
  return isVST3Prefetch();
 #else
  return false;

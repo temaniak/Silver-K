@@ -183,7 +183,7 @@ uint64_t CommandEngine::overflows() const noexcept {
 }
 
 uint64_t CommandEngine::inputOverflows() const noexcept {
-    return device_->error() == Device::Error::AudioCapacity;
+    return device_->metrics().inputOverflows;
 }
 
 std::string CommandEngine::failure() const {
@@ -193,7 +193,6 @@ std::string CommandEngine::failure() const {
     case Error::InvalidBlock: return "Unsupported host audio block";
     case Error::InvalidMidi: return "Invalid host MIDI packet";
     case Error::MidiCapacity: return "Controller MIDI queue is full";
-    case Error::AudioCapacity: return "Controller audio queue is full";
     case Error::ClockCapacity: return "Controller transport queue is full";
     case Error::Worker:
         try { device_->rethrowWorkerError(); }

@@ -239,23 +239,25 @@ struct CommandAudioDevice::Worker {
                 accepted += event.size;
         }
         midiBytes.fetch_add(accepted, std::memory_order_relaxed);
-        if (ready.load(std::memory_order_relaxed) && !input.pushGenerated(block.frames, [&](size_t i) {
-            const auto sample = block.inputLeft
-                ? (block.inputRight ? AudioInput::mono(block.inputLeft[i], block.inputRight[i])
-                                    : AudioInput::finite(block.inputLeft[i]))
-                : 0.0f;
+        const auto end = first + block.frames;
+        // The output for this block only depends on previously submitted input.
+        if (block.offline)
+            waitForOutput(end);
+        if (block.inputLeft && ready.load(std::memory_order_relaxed) && !input.pushGenerated(block.frames, [&](size_t i) {
+            const auto sample = block.inputRight ? AudioInput::mono(block.inputLeft[i], block.inputRight[i])
+                                                : AudioInput::finite(block.inputLeft[i]);
             return InputSample{inputStart + i, sample};
-        }))
-            fail(Error::AudioCapacity);
+        })) {
+            // The worker already supplies silence at timestamps with no input.
+            // Keep advancing the audio and control timelines after an ADC overrun.
+            inputOverflows.fetch_add(1, std::memory_order_relaxed);
+        }
         if (!ready.load(std::memory_order_acquire)) {
             acceptingBlock.store(false, std::memory_order_release);
             silence();
             return;
         }
 
-        const auto end = first + block.frames;
-        if (block.offline)
-            waitForOutput(end);
         uint64_t missing = 0, stale = 0;
         OutputSample sample{};
         for (auto at = first; at < end; ++at) {
@@ -608,6 +610,7 @@ struct CommandAudioDevice::Worker {
     std::atomic<Error> error{Error::None};
     std::atomic<uint64_t> consumed{0}, rendered{0}, midiBytes{0}, hostPositions{0}, missingFrames{0}, staleFrames{0};
     std::atomic<uint64_t> controlEvents{0}, outputEvents{0}, outputOverflows{0};
+    std::atomic<uint64_t> inputOverflows{0};
     std::atomic<bool> savePending{false};
     std::mutex saveMutex;
     std::optional<std::promise<Archive>> saveRequest;
@@ -649,7 +652,7 @@ void CommandAudioDevice::rethrowWorkerError() const {
 CommandAudioDevice::Metrics CommandAudioDevice::metrics() const noexcept {
     return {worker_->consumed.load(), worker_->rendered.load(), worker_->midiBytes.load(), worker_->hostPositions.load(),
             worker_->missingFrames.load(), worker_->staleFrames.load(), worker_->controlEvents.load(),
-            worker_->outputEvents.load(), worker_->outputOverflows.load()};
+            worker_->outputEvents.load(), worker_->outputOverflows.load(), worker_->inputOverflows.load()};
 }
 
 std::optional<NativeEditorState> CommandAudioDevice::editorState() noexcept { return worker_->editor.read(); }

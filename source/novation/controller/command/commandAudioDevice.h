@@ -78,10 +78,10 @@ public:
         // A short host buffer leaves the complete event pending.
         bool (*write)(void*, const MidiEvent&) noexcept = nullptr;
     };
-    enum class Error { None, InvalidBlock, InvalidMidi, MidiCapacity, AudioCapacity, ClockCapacity, Worker };
+    enum class Error { None, InvalidBlock, InvalidMidi, MidiCapacity, ClockCapacity, Worker };
     struct Metrics {
         uint64_t processedFrames, renderedFrames, midiBytes, hostPositions, missingFrames, staleFrames;
-        uint64_t controls, midiOutputEvents, midiOutputOverflows;
+        uint64_t controls, midiOutputEvents, midiOutputOverflows, inputOverflows;
     };
 
     virtual ~CommandAudioDevice();
