@@ -3058,16 +3058,42 @@ int run(char** argv) {
             checkPerformanceLamp(ui,processor);
             const juce::ScopedValueSetter<String> useNativeSkin(processor.skinChoice,Processor::defaultSkin);
             std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
-            auto* status=dynamic_cast<juce::Label*>(find(*editor,"setupStatus",true,false));
-            require(status && find(*editor,"soulTrainJuce",true),"Find the native editor and its underlying status label");
-            status->setText("Loading firmware...",juce::dontSendNotification);
+            juce::DocumentWindow nativeWindow("Silver-K Setup firmware status",juce::Colours::black,0);
+            nativeWindow.setContentNonOwned(editor.get(),true);
+            nativeWindow.setVisible(true);
+            auto* native=dynamic_cast<SoulTrainJuce*>(find(*editor,"soulTrainNative",true));
+            require(native && native->showPage("Setup") && native->currentScene()=="KS-setup-0",
+                    "Open the native KS Setup page before loading K-Station firmware");
+            const auto revision=processor.firmwareLoadRevision();
             require(processor.beginFirmwareLoad(k),"Start an asynchronous KS to K firmware handoff");
             const auto deadline=juce::Time::getMillisecondCounterHiRes()+8000.;
-            while((processor.isFirmwareLoading() || status->getText()=="Loading firmware...") &&
-                  juce::Time::getMillisecondCounterHiRes()<deadline)pump(.03);
-            require(processor.isKStation() && !processor.isFirmwareLoading() && status->getText()==processor.status(),
-                    "Hidden native controls must still publish the finished firmware status to SoulTrain");
-            std::cout<<"PASS: SoulTrain Setup receives the asynchronous firmware result\n";
+            juce::AudioBuffer<float> audio(2,256);
+            juce::MidiBuffer midi;
+            while((processor.firmwareLoadRevision()==revision || native->currentScene()!="K-setup-0") &&
+                  juce::Time::getMillisecondCounterHiRes()<deadline) {
+                audio.clear();
+                midi.clear();
+                processor.processBlock(audio,midi);
+                pump(.01);
+            }
+            require(processor.firmwareReady() && !processor.isFirmwareLoading() && processor.isKStation() &&
+                    processor.firmwareLoadRevision()!=revision && native->currentScene()=="K-setup-0",
+                    "Keep the native Setup page visible and update it after the asynchronous firmware load");
+            const auto* rescan=find(*native,"Rescan folders",false);
+            const auto* skins=find(*native,"Skins folder",false);
+            require(rescan && skins,"Find the resource action row above the firmware status");
+            // Four 28 px resource rows follow the 10 px gap below the actions.
+            const auto statusY=skins->getBottom()+10+4*28+8;
+            auto* canvas=skins->getParentComponent();
+            const auto status=canvas->createComponentSnapshot(
+                {skins->getX(),statusY,rescan->getRight()-skins->getX(),60});
+            bool renderedStatus=false;
+            for (int y=0;y<status.getHeight() && !renderedStatus;++y)
+                for (int x=0;x<status.getWidth() && !renderedStatus;++x)
+                    renderedStatus=status.getPixelAt(x,y).getBrightness()<.6f;
+            require(processor.status().isNotEmpty() && renderedStatus,"Draw the final firmware status below the resources");
+            nativeWindow.clearContentComponent();
+            std::cout<<"PASS: native Setup keeps its tab and draws the asynchronous firmware result\n";
             break;
         }
         for (const String& page:juce::StringArray{"Main","Extra","Browser","Setup","Perf"}) {
